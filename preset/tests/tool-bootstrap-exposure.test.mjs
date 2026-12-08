@@ -70,7 +70,7 @@ test('a pre-registered scoped browser tool becomes gateway-eligible but stays ou
 
 test('late Team registration is never gateway-eligible', async () => {
   const definition = {
-    name: 'spawn_teammate',
+    name: 'team_task_create',
     description: 'spawn a teammate',
     parameters: { type: 'object', properties: {} },
     output: { schema: { type: 'object' }, render: () => [] },

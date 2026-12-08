@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { apply as bootstrap } from '../tool-bootstrap.mjs'
-import { apply as discovery } from '../dev-tool-search.mjs'
 
 import { runtime } from './runtime-helper.mjs'
 const { Session, SESSION_FORMAT_VERSION } = await runtime('@deepseek-ai/dsh-session')
-const resident = ['bash', 'read', 'write', 'edit', 'glob', 'grep', 'todo_write', 'ask_user_question', 'dev_tool_search', 'exit_plan_mode']
+const resident = ['bash', 'read', 'write', 'edit', 'glob', 'grep', 'todo_write', 'ask_user_question', 'exit_plan_mode']
 const catalog = [...resident, 'str_replace_editor', 'memory_search', 'mcp__github__get_issue', 'mcp__github__list_issues', 'unrelated_tool'].map(name => ({ name, description: name }))
 let nextId = 0
 const fresh = () => Session.create(`lean-regression-${++nextId}`)
@@ -18,9 +17,9 @@ const fork = parent => {
   }, seed.length)
 }
 const restore = s => Session.fromRestore(s.id, structuredClone(s.snapshotEvents()), structuredClone(s.header), s.inheritedEventCount, 'detached')
-const toolCall = (s, names) => s.append('tool/call', {
-  turn: 1, step: 1, callId: `call-${s.seq}`, name: names ? 'dev_tool_search' : 'bash',
-  arguments: JSON.stringify(names ? { toolNames: names } : { command: 'true' }),
+const toolCall = s => s.append('tool/call', {
+  turn: 1, step: 1, callId: `call-${s.seq}`, name: 'bash',
+  arguments: JSON.stringify({ command: 'true' }),
 })
 const fixture = (overrides = {}) => {
   const hooks = new Map()
@@ -41,23 +40,23 @@ const fixture = (overrides = {}) => {
     dispose: session => hooks.get('session/disposed')(session),
   }
 }
-const TEAM_EXPECTED = ['spawn_teammate', 'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update', 'wait_agent', 'send_message', 'list_agents', 'interrupt_agent']
+const TEAM_EXPECTED = ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update', 'wait_agent', 'send_message', 'list_agents', 'interrupt_agent']
 const sorted = names => [...names].sort()
-const unlockedParent = () => { const s = fresh(); toolCall(s, ['memory_search', 'mcp__github__*']); return s }
+const promotedParent = () => { const s = fresh(); toolCall(s); return s }
 
 // Use the actual durable fork/restore boundary rather than firstLiveSeq.
-test('fork starts with two tools despite parent unlocks', async () => {
-  const child = fork(unlockedParent())
+test('fork starts with two tools despite parent promotion', async () => {
+  const child = fork(promotedParent())
   assert.deepEqual(await fixture().names(child), ['bash', 'str_replace_editor'])
   assert.deepEqual(child.ownEvents().map(e => e.type), ['session/end-seed'])
 })
 test('parent compaction does not become child compaction', async () => {
-  const parent = unlockedParent()
+  const parent = promotedParent()
   parent.append('compaction/end', {})
   assert.deepEqual(await fixture().names(fork(parent)), ['bash', 'str_replace_editor'])
 })
-test('fork promotes using its own call without parent unlocks', async () => {
-  const child = fork(unlockedParent()), f = fixture()
+test('fork promotes using its own call without inheriting parent state', async () => {
+  const child = fork(promotedParent()), f = fixture()
   await f.names(child)
   f.observe(child, toolCall(child))
   assert.deepEqual(await f.names(child), sorted(resident))
@@ -73,7 +72,7 @@ test('subagentResidentTools narrows the promoted child catalog', async () => {
     includeSubagents: true,
     promoteOn: 'either',
   })
-  const child = fork(unlockedParent())
+  const child = fork(promotedParent())
   const assemble = async session => (await hooks.get('system-prompt/assemble')(
     null,
     { agent: { session } },
@@ -98,6 +97,44 @@ test('the plan:policy section does not change the promoted tool catalog', async 
   assert.deepEqual(plan.tools, plain.tools)
 })
 
+test('an empty plan:policy is forwarded so alpha.1 retracts the plan instructions', async () => {
+  const f = fixture(), session = fresh()
+  f.observe(session, toolCall(session))
+  const assemble = async sections => (await f.hooks.get('system-prompt/assemble')(
+    null,
+    { agent: { session } },
+    async () => ({ tools: catalog, sections, contexts: [] }),
+  )).sections
+  assert.ok((await assemble([{ name: 'plan:policy', text: 'active plan' }]))
+    .some(section => section.name === 'plan:policy' && section.text === 'active plan'))
+  // Leaving plan mode renders the section with empty text; dropping it here
+  // would make an incremental host keep the earlier instructions forever.
+  assert.ok((await assemble([{ name: 'plan:policy', text: '' }]))
+    .some(section => section.name === 'plan:policy' && section.text === ''))
+})
+
+test('alpha.3 forwards plan status through enter, exit and withdrawal in both phases', async () => {
+  const f = fixture({ keptSections: ['plan:status'] }), session = fresh()
+  const assemble = sections => f.hooks.get('system-prompt/assemble')(
+    null, { agent: { session } }, async () => ({ tools: catalog, sections, contexts: [] }),
+  )
+  const policy = { name: 'plan:policy', order: 410, text: 'instructions apply while active' }
+  const status = { name: 'plan:status', order: 411, text: 'Plan mode is active.' }
+  const inactive = { ...status, text: 'Plan mode is inactive.' }
+  const nonPlan = { name: 'unrelated:status', order: 412, text: 'must not leak' }
+  for (const promoted of [false, true]) {
+    if (promoted) f.observe(session, toolCall(session))
+    const active = await assemble([policy, status, nonPlan])
+    assert.deepEqual(active.sections.filter(s => s.name.startsWith('plan:')), [policy, status])
+    assert.ok(!active.sections.some(s => s.name === nonPlan.name))
+    const exited = await assemble([policy, inactive])
+    assert.deepEqual(exited.sections.filter(s => s.name.startsWith('plan:')), [policy, inactive])
+    assert.deepEqual(exited.tools, active.tools)
+    const withdrawn = await assemble([policy])
+    assert.deepEqual(withdrawn.sections.filter(s => s.name === status.name).map(s => s.text), [''])
+  }
+})
+
 test('keptSections restores plugin guidance only after promotion', async () => {
   const f = fixture({ keptSections: ['tool:read'] })
   const session = fresh()
@@ -120,21 +157,21 @@ test('keptSections restores plugin guidance only after promotion', async () => {
   assert.deepEqual(plain.sections.map(s => s.name), ['deployment:persona-prefix'])
 })
 
-test('own unlock survives restore and cache disposal', async () => {
-  const child = fork(unlockedParent()), f = fixture()
+test('promotion survives restore and cache disposal', async () => {
+  const child = fork(promotedParent()), f = fixture()
   toolCall(child)
   await f.names(child)
-  f.observe(child, toolCall(child, ['memory_search']))
-  assert.deepEqual(await f.names(child), sorted([...resident, 'memory_search']))
+  f.observe(child, toolCall(child))
+  assert.deepEqual(await f.names(child), sorted(resident))
   const resumed = restore(child)
   assert.ok(resumed.firstLiveSeq > resumed.inheritedEventCount)
-  assert.deepEqual(await fixture().names(resumed), sorted([...resident, 'memory_search']))
+  assert.deepEqual(await fixture().names(resumed), sorted(resident))
   f.dispose(child)
-  assert.deepEqual(await f.names(resumed), sorted([...resident, 'memory_search']))
+  assert.deepEqual(await f.names(resumed), sorted(resident))
 })
 test('nested fork resets parent and grandparent state', async () => {
-  const child = fork(unlockedParent())
-  toolCall(child, ['unrelated_tool'])
+  const child = fork(promotedParent())
+  toolCall(child)
   assert.deepEqual(await fixture().names(fork(child)), ['bash', 'str_replace_editor'])
 })
 test('unseeded sessions retain independent promotion', async () => {
@@ -143,16 +180,14 @@ test('unseeded sessions retain independent promotion', async () => {
   f.observe(s, toolCall(s))
   assert.deepEqual(await f.names(s), sorted(resident))
 })
-test('own compaction resets phase but preserves own unlock', async () => {
-  const child = fork(unlockedParent()), f = fixture()
-  toolCall(child, ['unrelated_tool'])
+test('own compaction resets phase without changing the resident catalog', async () => {
+  const child = fork(promotedParent()), f = fixture()
+  toolCall(child)
   await f.names(child)
   f.observe(child, child.append('compaction/end', {}))
-  // Same catalog before and after compaction and after re-promotion: the
-  // provider prefix cache survives and nothing has to be unlocked again.
-  assert.deepEqual(await f.names(child), sorted([...resident, 'unrelated_tool']))
+  assert.deepEqual(await f.names(child), sorted(resident))
   f.observe(child, toolCall(child))
-  assert.deepEqual(await f.names(child), sorted([...resident, 'unrelated_tool']))
+  assert.deepEqual(await f.names(child), sorted(resident))
 })
 test('missing bootstrap member warns and keeps the narrowed catalog', async () => {
   const f = fixture()
@@ -176,47 +211,9 @@ test('plan and policy contexts survive restricted assembly', async () => {
   assert.deepEqual(a.sections.map(i => i.name), ['deployment:persona-prefix', 'plan:policy'])
   assert.deepEqual(a.contexts.map(i => i.name), ['sandbox:policy'])
 })
-const searchTool = (schemas = () => catalog) => {
-  let tool
-  discovery({ tools: { register: value => { tool = value }, schemas } })
-  return tool
-}
-test('toolNames schema preserves item type', () => {
-  assert.deepEqual(searchTool().parameters.properties.toolNames.items, { type: 'string' })
-})
-test('unknown names and unmatched patterns do not report success', async () => {
-  const { text } = await searchTool().execute({ toolNames: ['nonexistent', 'missing_*'] }, {})
-  assert.doesNotMatch(text, /Unlocked for the next request/)
-  assert.match(text, /No tools.*match/i)
-  assert.match(text, /nonexistent/)
-  assert.match(text, /missing_\*/)
-})
-test('exact, prefix and bare MCP unlocks report resolved tools', async () => {
-  for (const pattern of ['mcp__github__*', 'mcp__github']) {
-    const { text } = await searchTool().execute({ toolNames: ['memory_search', pattern, 'nonexistent'] }, {})
-    assert.match(text, /Unlocked for the next request.*memory_search/)
-    assert.match(text, /mcp__github__get_issue/)
-    assert.match(text, /mcp__github__list_issues/)
-    assert.match(text, /No tools.*match.*nonexistent/i)
-  }
-})
-test('catalog failure never claims success', async () => {
-  const { text } = await searchTool(() => { throw new Error('catalog offline') }).execute({ toolNames: ['memory_search'] }, {})
-  assert.doesNotMatch(text, /Unlocked for the next request/)
-  assert.match(text, /catalog offline/)
-})
-test('Chinese joined search remains AND matched', async () => {
-  const schemas = [{ name: 'browser_screenshot', description: 'browser screenshot' }, { name: 'browser_navigate', description: 'browser navigation' }]
-  const { text } = await searchTool(() => schemas).execute({ query: '\u6d4f\u89c8\u5668\u622a\u56fe' }, {})
-  assert.match(text, /browser_screenshot/)
-  assert.doesNotMatch(text, /browser_navigate/)
-})
-
 // --- Agent Team explicit-request routing (2026-09-13) -------------------------
 // Regression: a prompt that explicitly names the Agent Team subagent must expose
-// the team tools on the turn's FIRST request. Before the fix they were reachable
-// only through dev_tool_search, so the first call was inevitably the resident
-// `subagent` and the model obeyed only after the user repeated the instruction.
+// the team tools on the turn's FIRST request.
 const teamCatalog = [...catalog, ...TEAM_EXPECTED.map(name => ({ name, description: name }))]
 const userPrompt = (s, text) => s.append('user/message', {
   content: [{ type: 'text', text }], source: { kind: 'user' }, role: 'user', id: `msg-${s.seq}`,
@@ -229,7 +226,7 @@ test('explicit Agent Team prompt exposes team tools on the first request', async
   const s = fresh()
   userPrompt(s, '\u7528 AGENT TEAM \u5b50\u4ee3\u7406\u5b8c\u6210\u8fd9\u4e2a\u4efb\u52a1')
   const names = await fixture().names(s, teamCatalog)
-  assert.ok(names.includes('spawn_teammate'), 'spawn_teammate must be in the first request catalog')
+  assert.ok(names.includes('team_task_create'), 'team_task_create must be in the first request catalog')
   assert.ok(names.includes('wait_agent'))
   assert.ok(names.includes('send_message'))
   // The route note is a user-request fact, not a claim about THIS turn: the
@@ -239,6 +236,22 @@ test('explicit Agent Team prompt exposes team tools on the first request', async
   assert.ok(note, 'a user Team request must carry the route note')
   assert.match(note.text, /本会话已启用/)
   assert.doesNotMatch(note.text, /本轮用户显式/)
+})
+
+test('Team guidance names only the controls in a partial native tool step', async () => {
+  const s = fresh()
+  userPrompt(s, 'use the Agent Team')
+  const { assembly, hooks } = fixture()
+  const available = ['send_message', 'wait_agent'].map(name => ({ name }))
+  const legacy = await assembly(s, [...catalog, ...available])
+  const native = await hooks.get('system-prompt/assemble')(null, {
+    agent: { session: s }, toolStep: { declarations: available },
+  }, async () => ({ sections: [], contexts: [] }))
+  for (const response of [legacy, native]) {
+    const note = response.sections.find(section => section.name === 'lean:team-route')
+    assert.match(note.text, /wait_agent.*send_message/)
+    assert.doesNotMatch(note.text, /team_task_|list_agents|interrupt_agent/)
+  }
 })
 
 test('an ordinary prompt keeps the lean bootstrap catalog', async () => {
@@ -266,7 +279,7 @@ test('an explicit prohibition never arms Team routing', async () => {
 test('a prohibition aimed at the ordinary subagent does not negate a later Team request', async () => {
   const s = fresh()
   userPrompt(s, '不要用普通 subagent，改用 Agent Team')
-  assert.ok((await fixture().names(s, teamCatalog)).includes('spawn_teammate'))
+  assert.ok((await fixture().names(s, teamCatalog)).includes('team_task_create'))
 })
 
 test('common prohibition expressions close an already-armed Team session', async () => {
@@ -281,30 +294,31 @@ test('common prohibition expressions close an already-armed Team session', async
     const s = fresh()
     userPrompt(s, '用 Agent Team 做这件事')
     const f = fixture()
-    assert.ok((await f.names(s, teamCatalog)).includes('spawn_teammate'), `armed before: ${text}`)
+    assert.ok((await f.names(s, teamCatalog)).includes('team_task_create'), `armed before: ${text}`)
     userPrompt(s, text)
     f.observe(s, s.ownEvents().at(-1))
     const names = await f.names(s, teamCatalog)
-    assert.ok(!names.includes('spawn_teammate'), `closed by: ${text}`)
+    assert.ok(!names.includes('team_task_create'), `closed by: ${text}`)
     const sections = (await f.assembly(s, teamCatalog)).sections
-    assert.ok(!sections.some(section => section.name === 'lean:team-route'), `no route note: ${text}`)
+    // alpha.1 retracts the note with an empty section of the same name.
+    assert.ok(!sections.some(section => section.name === 'lean:team-route' && section.text.trim().length > 0), `no route note: ${text}`)
   }
 })
 
 test('a Team request followed by an ordinary-subagent prohibition stays armed', async () => {
   const s = fresh()
   userPrompt(s, '用 Agent Team，不要用普通 subagent')
-  assert.ok((await fixture().names(s, teamCatalog)).includes('spawn_teammate'))
+  assert.ok((await fixture().names(s, teamCatalog)).includes('team_task_create'))
 })
 
 test('a later explicit request re-arms Team after a prohibition', async () => {
   const s = fresh()
   userPrompt(s, '不要使用 Agent Team')
   const f = fixture()
-  assert.ok(!(await f.names(s, teamCatalog)).includes('spawn_teammate'))
+  assert.ok(!(await f.names(s, teamCatalog)).includes('team_task_create'))
   userPrompt(s, '现在用 Agent Team 做这件事')
   f.observe(s, s.ownEvents().at(-1))
-  assert.ok((await f.names(s, teamCatalog)).includes('spawn_teammate'))
+  assert.ok((await f.names(s, teamCatalog)).includes('team_task_create'))
 })
 
 test('runtime Team-Lead identity arms the tools without the user-request note', async () => {
@@ -316,7 +330,7 @@ test('runtime Team-Lead identity arms the tools without the user-request note', 
     id: `runtime-${s.seq}`,
   }, { surfaceOp: 'append' })
   const f = fixture()
-  assert.ok((await f.names(s, teamCatalog)).includes('spawn_teammate'))
+  assert.ok((await f.names(s, teamCatalog)).includes('team_task_create'))
   const sections = (await f.assembly(s, teamCatalog)).sections
   assert.deepEqual(sections.map(section => section.name), ['deployment:persona-prefix', 'plan:policy'])
 })
@@ -340,7 +354,7 @@ test('Team routing survives promotion and is incremental', async () => {
   await f.names(s, teamCatalog)
   f.observe(s, toolCall(s))
   const names = await f.names(s, teamCatalog)
-  assert.ok(names.includes('spawn_teammate'), 'team tools must survive promotion')
+  assert.ok(names.includes('team_task_create'), 'team tools must survive promotion')
   assert.deepEqual(names, sorted([...resident, ...TEAM_EXPECTED]))
 })
 
@@ -356,10 +370,10 @@ test('Team mode stays armed across follow-up turns that never repeat the phrase'
   const s = fresh()
   userPrompt(s, '\u7528 AGENT TEAM \u5b50\u4ee3\u7406\u505a\u8fd9\u4ef6\u4e8b')
   const f = fixture()
-  assert.ok((await f.names(s, teamCatalog)).includes('spawn_teammate'))
+  assert.ok((await f.names(s, teamCatalog)).includes('team_task_create'))
   // A team task is multi-turn: the next instruction is typically just "继续".
   userPrompt(s, '\u7ee7\u7eed')
-  assert.ok((await f.names(s, teamCatalog)).includes('spawn_teammate'),
+  assert.ok((await f.names(s, teamCatalog)).includes('team_task_create'),
     'a follow-up turn must not drop the team tools')
   assert.ok((await f.names(s, teamCatalog)).includes('wait_agent'))
 })
@@ -368,7 +382,7 @@ test('Team mode survives restore from the durable log', async () => {
   const s = fresh()
   userPrompt(s, 'use the agent team')
   const restored = restore(s)
-  assert.ok((await fixture().names(restored, teamCatalog)).includes('spawn_teammate'),
+  assert.ok((await fixture().names(restored, teamCatalog)).includes('team_task_create'),
     'a cold re-scan must re-derive Team mode from the durable user message')
 })
 
@@ -398,8 +412,8 @@ test('Team tools appear on the FIRST request with the real claim-before-log orde
   inboxSplice(s, '\u7528 AGENT TEAM \u5b50\u4ee3\u7406\u5e76\u884c\u5ba1\u67e5')
   assert.deepEqual(s.ownEvents().map(e => e.type), ['agent/inbox/spliced'])
   const names = await fixture().names(s, teamCatalog)
-  assert.ok(names.includes('spawn_teammate'),
-    'the first request must already expose spawn_teammate (assembly runs before user/message is logged)')
+  assert.ok(names.includes('team_task_create'),
+    'the first request must already expose team_task_create (assembly runs before user/message is logged)')
   assert.equal(names.filter(n => TEAM_EXPECTED.includes(n)).length, TEAM_EXPECTED.length)
 })
 
@@ -420,7 +434,7 @@ test('Team arming from a splice survives restore', async () => {
   inboxSplice(s, 'use the agent team')
   assert.deepEqual(s.ownEvents().map(e => e.type), ['agent/inbox/spliced'])
   const restored = restore(s)
-  assert.ok((await fixture().names(restored, teamCatalog)).includes('spawn_teammate'))
+  assert.ok((await fixture().names(restored, teamCatalog)).includes('team_task_create'))
 })
 
 test('a fork must not inherit Team arming from a parent splice', async () => {
@@ -461,4 +475,86 @@ test('a present-but-invalid bootstrapTools still rejects the mount', () => {
       /bootstrapTools must be a non-empty array of non-empty strings/,
       `expected ${JSON.stringify(value)} to be rejected`)
   }
+})
+
+test('explicit /boost arms full Agent Team tools, host team/mode, team:policy and teammate board access', async () => {
+  const hooks = new Map()
+  const enabledCalls = []
+  let teamEnabled = false
+  const agentsMap = new Map()
+  const ctx = {
+    on: (name, fn) => hooks.set(name, fn),
+    logger: { warn() {} },
+    get: (service) => {
+      if (service === 'agentTeams') {
+        return {
+          isEnabled: () => teamEnabled,
+          setEnabled: async (agent, val) => {
+            teamEnabled = val
+            enabledCalls.push({ id: agent.session.id, val })
+            agent.session.append('team/mode', { enabled: val })
+          },
+        }
+      }
+      if (service === 'agents') return agentsMap
+      return undefined
+    },
+  }
+  bootstrap(ctx, { residentTools: resident })
+
+  const parent = fresh()
+  const parentAgent = { session: parent }
+  agentsMap.set(parent.id, parentAgent)
+  const boostMsg = { role: 'user', id: 'm-boost', source: { kind: 'user' }, content: [{ type: 'text', text: '/boost 分析这160个api还有哪些参数不对' }] }
+  parent.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [boostMsg] })
+
+  // pre-step auto-enables host Agent Teams (`team/mode { enabled: true }`) before tools.resolve
+  await hooks.get('agent/pre-step')({ agent: parentAgent, messages: [boostMsg], step: 1 }, async () => ({ kind: 'enter', messages: [boostMsg] }))
+  assert.deepEqual(enabledCalls, [{ id: parent.id, val: true }])
+
+  // assembly exposes all 8 Team tools + team:policy + lean:team-route on request #1
+  const assembled = await hooks.get('system-prompt/assemble')(null, { agent: parentAgent }, async () => ({
+    tools: teamCatalog,
+    sections: [{ name: 'team:policy', order: 600, text: 'Agent Teams is available in this session.' }],
+    contexts: [],
+  }))
+  const names = assembled.tools.map(t => t.name)
+  for (const teamTool of TEAM_EXPECTED) assert.ok(names.includes(teamTool), `missing ${teamTool}`)
+  assert.ok(assembled.sections.some(s => s.name === 'team:policy' && s.text.includes('Agent Teams')))
+  assert.ok(assembled.sections.some(s => s.name === 'lean:team-route'))
+
+  // Spawned teammate child under Team parent gets shared task board + send_message + list_agents + team:policy
+  const child = Session.create(`child-team-${parent.id}`, undefined, {
+    version: SESSION_FORMAT_VERSION, id: `child-team-${parent.id}`, createdAt: Date.now(), isSeeded: false,
+    origin: 'subagent', parentSession: parent.id, delegationDepth: 1, agentPreset: 'lean',
+  })
+  child.append('subagent/descriptor', { provider: 'spawn', mode: 'continuable' })
+  const childAssembled = await hooks.get('system-prompt/assemble')(null, { agent: { session: child } }, async () => ({
+    tools: teamCatalog,
+    sections: [{ name: 'team:policy', order: 600, text: 'Agent Teams is available in this session.' }],
+    contexts: [],
+  }))
+  const childNames = childAssembled.tools.map(t => t.name)
+  for (const needed of ['send_message', 'team_task_list', 'team_task_get', 'team_task_update', 'list_agents']) {
+    assert.ok(childNames.includes(needed), `teammate missing ${needed}`)
+  }
+  assert.ok(!childNames.includes('team_task_create'), 'Lead owns task creation; teammate must not receive team_task_create')
+  assert.ok(!childNames.includes('interrupt_agent'), 'teammate must not receive interrupt_agent')
+  const policy = childAssembled.sections.find(s => s.name === 'team:policy')?.text ?? ''
+  assert.match(policy, /只领一项进行中的共享任务.*todo_write/)
+  assert.match(policy, /只有阶段成果可供他人开工、出现阻塞或需要拍板时.*send_message/)
+  assert.match(policy, /不发心跳/)
+
+  // Negated /boost or explicit prohibition does NOT arm Team
+  for (const negatedText of ['不要用 /boost', '/boost 但不要使用团队']) {
+    const s = fresh()
+    userPrompt(s, negatedText)
+    assert.deepEqual(await fixture().names(s, teamCatalog), ['bash', 'str_replace_editor'], negatedText)
+  }
+
+  // UI manual team/mode toggle also arms Team tools
+  const uiSession = fresh()
+  uiSession.append('team/mode', { enabled: true })
+  const uiNames = await fixture().names(uiSession, teamCatalog)
+  assert.ok(uiNames.includes('team_task_create'), 'manual UI team/mode toggle must arm Team tools')
 })

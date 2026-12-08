@@ -7,14 +7,12 @@
  * (`tools.resolve()` → `systemPrompt.assemble({ toolSet })`), and the payload
  * handed to the `system-prompt/assemble` waterfall no longer carries `tools`
  * at all. Narrowing therefore happens through `ctx.tools.restrict({ deny })`,
- * whose masks also hide the restricted tools from `tools.schemas(agent)` — the
- * very source `dev_tool_search` needs in order to search and unlock them.
+ * whose masks also hide restricted tools from `tools.schemas(agent)`.
  *
  * The fix is a per-session snapshot: tool-bootstrap lifts its own restriction
  * at `turn/start` (before any resolve), reads the full catalog once, re-applies
- * the restriction, and parks the snapshot here. `dev_tool_search` reads the
- * same snapshot instead of calling `schemas(agent)`, so the index keeps showing
- * every registered tool while the model only sees the admitted subset.
+ * the restriction, and parks the snapshot here. The snapshot supports the
+ * legacy assemble path; current discovery and calls go through tool_gateway.
  *
  * Plain relative module, no external imports: preset files resolve from
  * ~/.dsh/.agent-presets/lean, where only `@local/dsh-agent-preset-lean` (the

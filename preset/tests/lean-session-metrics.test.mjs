@@ -358,6 +358,31 @@ test('compact and full event parsing produce identical metrics', () => {
   assert.deepEqual(compact, full)
 })
 
+test('a batch partial failure and an unknown tool survive the compact path', () => {
+  const events = [
+    { type: 'session', seq: 1, id: 'session-batch-0001', agentPreset: 'lean' },
+    { type: 'request/header', seq: 2, data: { reason: 'initial', header: { tools: [{ name: 'bash' }], config: { model: 'fixture' } } } },
+    { type: 'tool/call', seq: 3, data: { callId: 'c1', name: 'tool_gateway', arguments: JSON.stringify({ calls: [{ name: 'read' }, { name: 'grep' }] }) } },
+    { type: 'tool/result', seq: 4, data: { toolCallId: 'c1', message: { isError: false, content: [{ type: 'text', text: 'BATCH PARTIAL FAILURE: 1/2 calls failed' }] } } },
+    { type: 'tool/call', seq: 5, data: { callId: 'c2', name: 'tool_gateway', arguments: JSON.stringify({ action: 'call', name: 'nope' }) } },
+    { type: 'tool/result', seq: 6, data: { toolCallId: 'c2', message: { isError: true, content: [{ type: 'text', text: 'Unknown tool "nope"' }] } } },
+  ]
+  const text = events.map(event => JSON.stringify(event)).join('\n')
+  const full = buildSessionMetrics({ id: 'session-batch-0001', file: '/dev/null', events: parseEvents(text).events })
+  const compact = buildSessionMetrics({ id: 'session-batch-0001', file: '/dev/null', events: parseSessionLog(Buffer.from(text)).events })
+  for (const metrics of [full, compact]) {
+    assert.equal(metrics.gateway.batchCalls, 1)
+    assert.equal(metrics.gateway.batchItems, 2)
+    assert.equal(metrics.gateway.batchPartialFailures, 1)
+    assert.equal(metrics.gateway.batchFailedItems, 1)
+    // A batch omits `action`; it must still count as a call, not as "other".
+    assert.equal(metrics.gateway.actions.call, 2)
+    assert.equal(metrics.gateway.actions.other, 0)
+    assert.equal(metrics.gateway.errorKinds['unknown-tool'], 1)
+  }
+  assert.deepEqual(compact.gateway, full.gateway)
+})
+
 test('parseSessionLog splits a decompressed Buffer on newline bytes only', () => {
   const body = `${JSON.stringify({ type: 'session', id: 'session-中文-0007', agentPreset: 'lean' })}\n${JSON.stringify({ type: 'tool/result', seq: 2, data: { message: { toolCallId: 'x', isError: false, content: [{ type: 'text', text: '编辑成功\n[exit code: 1]' }] } } })}\n`
   const parsed = parseSessionLog(Buffer.from(body, 'utf8'))

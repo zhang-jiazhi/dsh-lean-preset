@@ -5,7 +5,7 @@ import { runtime } from './runtime-helper.mjs'
 
 const { Session, SESSION_FORMAT_VERSION } = await runtime('@deepseek-ai/dsh-session')
 
-const definitions = ['bash', 'tool_gateway', 'browser_click', 'spawn_teammate', 'send_message', 'read'].map(name => ({
+const definitions = ['bash', 'tool_gateway', 'browser_click', 'team_task_create', 'send_message', 'read'].map(name => ({
   name,
   description: name,
   parameters: { type: 'object', properties: {} },
@@ -140,7 +140,7 @@ test('resolve exposure narrows the catalog by phase and Team arming', async () =
   const scenario = await runScenario()
   assert.deepEqual(scenario.initial, ['bash', 'tool_gateway'])
   assert.deepEqual(scenario.promoted, ['bash', 'tool_gateway'])
-  assert.deepEqual(scenario.team, ['bash', 'send_message', 'spawn_teammate', 'tool_gateway'])
+  assert.deepEqual(scenario.team, ['bash', 'send_message', 'team_task_create', 'tool_gateway'])
 })
 
 test('resolve exposure isolates two Agent policies on one ToolsService', async () => {
@@ -279,6 +279,82 @@ test('a Team-spawned child gets send_message but no Team management tools', asyn
   const resolved = await tools.resolve({ agent: child, signal: new AbortController().signal })
   const names = [...resolved.view(child).keys()].sort()
   assert.ok(names.includes('send_message'))
-  assert.ok(!names.includes('spawn_teammate'))
   assert.ok(!names.includes('team_task_create'))
+})
+
+test('opt7: ordinary non-Team continuable subagent gets send_message directly without Team management tools', async () => {
+  const tools = new FakeTools()
+  for (const definition of definitions) tools.register(definition)
+  const parentSession = Session.create('ordinary-parent', [], {
+    version: SESSION_FORMAT_VERSION,
+    id: 'ordinary-parent',
+    createdAt: Date.now(),
+    isSeeded: false,
+    agentPreset: 'lean',
+  })
+  const childSession = Session.create('ordinary-child', [], {
+    version: SESSION_FORMAT_VERSION,
+    id: 'ordinary-child',
+    createdAt: Date.now(),
+    isSeeded: false,
+    agentPreset: 'lean',
+    parentSession: parentSession.id,
+    delegationDepth: 1,
+    origin: 'subagent',
+  })
+  childSession.append('subagent/descriptor', { provider: 'spawn', mode: 'continuable' })
+  const oneshotChild = Session.create('oneshot-child', [], {
+    version: SESSION_FORMAT_VERSION,
+    id: 'oneshot-child',
+    createdAt: Date.now(),
+    isSeeded: false,
+    agentPreset: 'lean',
+    parentSession: parentSession.id,
+    delegationDepth: 1,
+    origin: 'subagent',
+  })
+  oneshotChild.append('subagent/descriptor', { provider: 'spawn', mode: 'oneshot' })
+
+  const parent = { session: parentSession, ctx: { tools } }
+  const child = { session: childSession, ctx: { tools } }
+  const oneshot = { session: oneshotChild, ctx: { tools } }
+  const agents = new Map([[parentSession.id, parent], [childSession.id, child], [oneshotChild.id, oneshot]])
+  const hooks = new Map()
+  const subagentConfig = {
+    ...config,
+    subagentResidentTools: ['bash', 'tool_gateway', 'send_message'],
+    subagentCompactionTools: ['bash', 'tool_gateway', 'send_message'],
+  }
+  const install = (agent) => bootstrap({
+    on: (name, hook) => hooks.set(`${agent.session.id}:${name}`, hook),
+    logger: { warn() {} },
+    get: name => name === 'tools'
+      ? tools
+      : name === 'agents'
+        ? { get: id => agents.get(id), list: () => [...agents.values()] }
+        : undefined,
+  }, subagentConfig)
+  install(parent)
+  install(child)
+  install(oneshot)
+
+  // Parent receives an ordinary non-Team prompt.
+  const normalPrompt = {
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'Inspect this repository and summarize findings.' }],
+  }
+  parentSession.append('user/message', normalPrompt, { surfaceOp: 'append' })
+  hooks.get('ordinary-parent:session/event')?.(parentSession, { type: 'agent/inbox/spliced', data: { inserted: [normalPrompt] } })
+  hooks.get('ordinary-child:session/event')?.(childSession, { type: 'agent/inbox/spliced' })
+  hooks.get('oneshot-child:session/event')?.(oneshotChild, { type: 'agent/inbox/spliced' })
+
+  const parentNames = [...(await tools.resolve({ agent: parent, signal: new AbortController().signal })).view(parent).keys()]
+  const childNames = [...(await tools.resolve({ agent: child, signal: new AbortController().signal })).view(child).keys()]
+  const oneshotNames = [...(await tools.resolve({ agent: oneshot, signal: new AbortController().signal })).view(oneshot).keys()]
+
+  assert.ok(!parentNames.includes('send_message'), 'unarmed root parent must keep send_message hidden')
+  assert.ok(childNames.includes('send_message'), 'ordinary continuable subagent must receive send_message directly')
+  assert.ok(!childNames.includes('team_task_create'), 'Team management tools must stay hidden on ordinary subagent')
+  assert.ok(!oneshotNames.includes('send_message'), 'oneshot non-Team subagent must not receive send_message')
 })

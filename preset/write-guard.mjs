@@ -7,7 +7,7 @@
  * one behaviour prompts could not fix: bash file mutations bypass `fs/observed`,
  * so a later `edit` fails with "file changed since it was read".
  *
- * Measured in session-example (672 steps, 646 calls): ~70% of file mutations
+ * Measured in session-f3e29bde (672 steps, 646 calls): ~70% of file mutations
  * went through bash (29 × `python3 - <<PY` in-place replace, 2 × `cat >`,
  * `sed -i`), and exactly those writes bypass the read evidence `edit` needs.
  *
@@ -75,8 +75,8 @@ export const WORKSPACE_WRITE_REASON = [
 
 export const SLEEP_REASON = [
   'lean guard：不要用 `sleep` 等（一个睡眠的 step 会挡住这一轮）。',
-  '长命令用 `run_in_background: true` 异步跑，结束时结果会作为消息回来；',
-  '要主动收取就先用 `tool_gateway` 调 `job_list` 拿到 `job_id`，再 `call` `job_output`（参数名就是 `job_id`，不是 `id`），不要用 sleep 轮询。',
+  '长命令用 `run_in_background: true` 异步跑，无需轮询或死等——先推进其他独立步骤，若无其他可做事项请直接不调工具结束本轮，结束时宿主会自动推送输出并唤醒你（与子代理机制相同）；',
+  '仅当完成通知提示输出过大未能内联、或确需中途查进度/强停时，再经 `tool_gateway` 调 `job_output` / `job_list` / `job_kill`（参数名是 `job_id` 不是 `id`；避免长 `wait: true`，必要短等时 `timeout_ms <= 15000`），不要用 sleep 或 job_output 轮询。',
 ].join('')
 
 const normalize = (path) => {
@@ -137,20 +137,24 @@ const scan = (command) => {
   const redirects = []
   let words = []
   let word = ''
+  let startedWord = false
   let quote = null
+  let afterPipe = false
   let i = 0
 
   const flushWord = () => {
-    if (word.length > 0) {
+    if (startedWord || word.length > 0) {
       words.push(word)
       word = ''
+      startedWord = false
     }
   }
   const flushSegment = () => {
     flushWord()
     if (words.length > 0) {
-      segments.push({ words, heredocs: [] })
+      segments.push({ words, heredocs: [], afterPipe })
       words = []
+      afterPipe = false
     }
   }
   const readWord = (start) => {
@@ -185,19 +189,30 @@ const scan = (command) => {
   while (i < command.length) {
     const ch = command[i]
     if (quote !== null) {
+      if (quote === '"' && ch === '\\' && /["\\$`\n]/.test(command[i + 1] ?? '')) {
+        if (command[i + 1] !== '\n') word += command[i + 1]
+        i += 2
+        continue
+      }
       if (ch === quote) quote = null
       else word += ch
       i += 1
       continue
     }
     if (ch === '\\') {
-      word += command[i + 1] ?? ''
+      if (command[i + 1] !== '\n') word += command[i + 1] ?? ''
       i += 2
       continue
     }
     if (ch === "'" || ch === '"') {
+      startedWord = true
       quote = ch
       i += 1
+      continue
+    }
+    if (ch === '#' && word.length === 0 && !startedWord) {
+      const newline = command.indexOf('\n', i)
+      i = newline === -1 ? command.length : newline
       continue
     }
     if (ch === '<' && command[i + 1] === '<') {
@@ -254,7 +269,8 @@ const scan = (command) => {
     }
     if (ch === '|' || ch === ';' || ch === '&' || ch === '(' || ch === ')' || ch === '\n') {
       flushSegment()
-      i += 1
+      if (ch !== '\n') afterPipe = ch === '|' && command[i + 1] !== '|'
+      i += ch === '|' && (command[i + 1] === '|' || command[i + 1] === '&') ? 2 : 1
       continue
     }
     if (ch === ' ' || ch === '\t') {
@@ -268,6 +284,8 @@ const scan = (command) => {
   flushSegment()
   return { segments, redirects }
 }
+
+export { scan as scanShell }
 
 const baseName = (word) => word.split('/').pop() ?? word
 

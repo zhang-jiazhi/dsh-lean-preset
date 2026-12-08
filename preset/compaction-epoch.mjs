@@ -20,7 +20,7 @@
  *
  * By default subagents (`delegationDepth > 0`) skip the bootstrap pair and enter
  * the lean resident phase on their first request. They still pass through the
- * resident/unlocked filter; only that child's own unlock log is considered.
+ * resident-tool filter; no per-session dynamic tool expansion is used.
  * Set `includeSubagents: true` to make subagents follow the same bootstrap/
  * anchor phase as top-level sessions.
  */
@@ -40,7 +40,7 @@
  * is what makes deferring safe rather than broken.
  *
  * WHY IT CANNOT SIMPLY BE DROPPED: this read is the cold-start path — a resumed
- * session remounts the preset and must rebuild state (unlock set, team arming,
+ * session remounts the preset and must rebuild state (phase, Team arming,
  * epoch) from the durable log, because historical events are not re-published to
  * `session/event` subscribers. Removing the read without a projection provider
  * would silently lose that state on every resume.
@@ -74,7 +74,7 @@ export function sessionEvents(session) {
  * loaded-topic versions (rules-hybrid), and the loaded-skill versions
  * (skill-search). Over the real sessions the core block was re-sent 41 times
  * beyond the `1 + successful compactions` expectation (1,306 chars each,
- * ~330 tokens). `session-example` alone accounts for 21 of them.
+ * ~330 tokens). `session-baa1e679` alone accounts for 21 of them.
  * It also re-narrows the tool catalog mid-conversation: of the 35 failed
  * compactions followed by another request, 13 changed the catalog (one session
  * oscillated 20 -> 14 -> 20 five times).
@@ -148,7 +148,7 @@ export function createEpochPromotion(promoteEvents, options = {}) {
       const session = agent.session
       if (session === undefined) return { boundary: -1, promoted: true }
       // With includeSubagents disabled, subagents skip the bootstrap pair but
-      // still receive only resident + their own explicitly unlocked tools.
+      // still receive only their configured resident tools.
       // This preset enables it, so children follow the normal bootstrap phase.
       if (!includeSubagents && (session.header?.delegationDepth ?? 0) > 0) return { boundary: -1, promoted: true }
       return state.get(session.id) ?? scan(session)

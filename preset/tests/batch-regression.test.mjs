@@ -13,7 +13,6 @@ const batchModule = ['../../../local-plugins/dsh-lean-batch/lib/index.js', '../.
   .find(url => existsSync(fileURLToPath(url)))
 const { apply: batch, normalizeProgram, repairArguments, planGlob } = await import(batchModule.href)
 import { stripTypeScriptTypes } from 'node:module'
-import { apply as discovery } from '../dev-tool-search.mjs'
 import { runtime } from './runtime-helper.mjs'
 
 const capture = (apply, extra = {}) => {
@@ -22,8 +21,6 @@ const capture = (apply, extra = {}) => {
   return tool
 }
 const batchTool = capture(batch)
-const search = capture(discovery, { tools: { schemas: () => [batchTool, search] } })
-const rows = text => [...text.matchAll(/^- ([^:]+):/gm)].map(match => match[1])
 
 // 0.2 executor contract: a nested dispatch is a single-call batch, not the
 // pre-0.2 {callId,name,...} shape (which made input.calls undefined).
@@ -33,36 +30,6 @@ const nested = input => {
   return { name: input.calls[0].name, arguments: JSON.parse(input.calls[0].arguments ?? '{}') }
 }
 const settle = result => ({ results: [{ result }] })
-
-for (const query of ['程序化', '编排', '批量', '程序化批量编排', '程序化 批量 编排 工具', 'batch 程序化批量编排 工具']) {
-  test(`Chinese batch discovery: ${query}`, async () => {
-    const { text } = await search.execute({ query }, {})
-    assert.equal(rows(text)[0], 'batch')
-    assert.doesNotMatch(text, /^Unlocked/m)
-  })
-}
-
-test('combined discovery does not ask for a second unlock', async () => {
-  const { text } = await search.execute({ query: '程序化批量编排', toolNames: ['batch'] }, {})
-  assert.match(text, /^Unlocked for the next request: batch$/m)
-  assert.ok(rows(text).includes('batch'))
-  assert.doesNotMatch(text, /Unlock with dev_tool_search/)
-})
-
-test('query-only discovery still explains how to unlock', async () => {
-  const { text } = await search.execute({ query: '程序化批量编排' }, {})
-  assert.match(text, /Unlock with dev_tool_search/)
-})
-
-test('exact-name unlock works without a query', async () => {
-  const { text } = await search.execute({ toolNames: ['batch'] }, {})
-  assert.equal(text, 'Unlocked for the next request: batch')
-})
-
-test('usage teaches name-only unlock and same-call search', () => {
-  assert.match(search.description, /toolNames.*alone/)
-  assert.match(search.description, /SAME call/)
-})
 
 test('MCP guidance uses exact bracket names and the canonical result envelope', () => {
   assert.match(batchTool.description, /tools\["mcp__playwright-mcp__browser_navigate"\]/)
@@ -76,21 +43,13 @@ test('MCP guidance uses exact bracket names and the canonical result envelope', 
   assert.match(batchTool.description, /When one batch already returns the requested aggregate/)
   assert.match(batchTool.description, /unanchored regex/)
   assert.match(batchTool.description, /set `timeoutMs` explicitly/)
-  assert.match(batchTool.description, /ONE dev_tool_search call/)
+  assert.match(batchTool.description, /tool_gateway/)
 })
 
-test('batch description stays compact once unlocked', () => {
-  // Every request after unlock carries it; 2026-09-23 it had grown to 5.2 KB.
+test('batch description stays compact for on-demand gateway use', () => {
+  // The batch schema stays off the resident prefix unless requested through the gateway.
   const bytes = Buffer.byteLength(JSON.stringify({ d: batchTool.description, p: batchTool.parameters }))
   assert.ok(bytes < 4300, `batch schema is ${bytes} bytes`)
-})
-
-test('bash inner calls get the installed required description filled in', () => {
-  const bash = registered.get('bash')
-  assert.ok(bash.parameters.required.includes('description'))
-  assert.deepEqual(repairArguments('bash', bash, { command: 'ls' }), { command: 'ls', description: 'batch: bash' })
-  assert.deepEqual(repairArguments('bash', bash, { command: 'ls', description: 'mine' }), { command: 'ls', description: 'mine' })
-  assert.deepEqual(repairArguments('read', registered.get('read'), { file_path: '/x' }), { file_path: '/x' })
 })
 
 test('root-relative glob patterns mean the top level of path, as the installed tool runs rg', () => {
@@ -146,6 +105,14 @@ fsSearch.applyGlobTool(ctx, { maxResults: 100 })
 fsSearch.applyGrepTool(ctx, { maxMatches: 250 })
 const bash = await runtime('@deepseek-ai/dsh-tool-bash')
 bash.apply(ctx, {})
+
+test('bash inner calls get the installed required description filled in', () => {
+  const bashTool = registered.get('bash')
+  assert.ok(bashTool.parameters.required.includes('description'))
+  assert.deepEqual(repairArguments('bash', bashTool, { command: 'ls' }), { command: 'ls', description: 'batch: bash' })
+  assert.deepEqual(repairArguments('bash', bashTool, { command: 'ls', description: 'mine' }), { command: 'ls', description: 'mine' })
+  assert.deepEqual(repairArguments('read', registered.get('read'), { file_path: '/x' }), { file_path: '/x' })
+})
 
 for (const name of ['read', 'grep', 'glob']) {
   test(`${name} guidance agrees with installed output schema`, () => {

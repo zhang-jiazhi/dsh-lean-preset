@@ -204,6 +204,12 @@ test('a non-lean Agent is untouched by the resolve filter', async () => {
   // one; even if the patched resolve() is shared, the wrapper must leave the
   // admitted set untouched instead of narrowing it to LEAN's keep list.
   assert.deepEqual(await view(f), ['bash', 'mcp__playwright-mcp__browser_click', 'tool_gateway'])
+  f.hooks.get('tools/change')()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(await view(f), ['bash', 'mcp__playwright-mcp__browser_click', 'tool_gateway'])
+  sync(f.hooks, f.agent.session)
+  assert.deepEqual(await view(f), ['bash', 'mcp__playwright-mcp__browser_click', 'tool_gateway'])
+  assert.equal(isGatewayEligible(click, f.agent), false)
 })
 
 test('resident core and the gateway are never gateway-eligible', async () => {
@@ -219,7 +225,7 @@ test('resident core and the gateway are never gateway-eligible', async () => {
 })
 
 test('Team tools appear in the resolve view only after an explicit Team intent', async () => {
-  const spawn = definition('spawn_teammate')
+  const spawn = definition('team_task_create')
   const send = definition('send_message')
   const f = harness({ defs: [definition('bash'), definition('tool_gateway'), spawn, send], session: makeSession('team-arm') })
   f.tools.register(spawn)
@@ -231,11 +237,11 @@ test('Team tools appear in the resolve view only after an explicit Team intent',
   f.agent.session.append('user/message', teamPrompt, { surfaceOp: 'append' })
   f.hooks.get('session/event')?.(f.agent.session, { type: 'agent/inbox/spliced', data: { inserted: [teamPrompt] } })
   f.hooks.get('session/event')?.(f.agent.session, { type: 'turn/start' })
-  assert.deepEqual(await view(f), ['bash', 'send_message', 'spawn_teammate', 'tool_gateway'])
+  assert.deepEqual(await view(f), ['bash', 'send_message', 'team_task_create', 'tool_gateway'])
 })
 
 test('the Team Lead runtime snapshot arms Team mode from request one', async () => {
-  const spawn = definition('spawn_teammate')
+  const spawn = definition('team_task_create')
   const send = definition('send_message')
   const f = harness({ defs: [definition('bash'), definition('tool_gateway'), spawn, send], session: makeSession('team-lead') })
   f.tools.register(spawn)
@@ -250,11 +256,11 @@ test('the Team Lead runtime snapshot arms Team mode from request one', async () 
   f.agent.session.append('user/message', leadSnapshot, { surfaceOp: 'append' })
   f.hooks.get('session/event')?.(f.agent.session, { type: 'agent/inbox/spliced', data: { inserted: [leadSnapshot] } })
 
-  assert.deepEqual(await view(f), ['bash', 'send_message', 'spawn_teammate', 'tool_gateway'])
+  assert.deepEqual(await view(f), ['bash', 'send_message', 'team_task_create', 'tool_gateway'])
 })
 
 test('a runtime snapshot without the lead marker does not arm Team mode', async () => {
-  const spawn = definition('spawn_teammate')
+  const spawn = definition('team_task_create')
   const f = harness({ defs: [definition('bash'), definition('tool_gateway'), spawn], session: makeSession('runtime-plain') })
   f.tools.register(spawn)
   const snapshot = {
@@ -275,11 +281,13 @@ test('edit, write and bash schemas carry their hints after promotion', async () 
   promote(f)
   const resolved = await f.tools.resolve({ agent: f.agent, signal: new AbortController().signal })
   const view = resolved.view(f.agent)
-  assert.match(view.get('edit').description, /Read the file with the `read` tool before editing/)
-  assert.match(view.get('edit').description, /prefer `edit` over scripted rewrites/)
-  assert.match(view.get('write').description, /Read the file before overwriting/)
-  assert.match(view.get('bash').description, /`job_output` \/ `job_list` are gateway tools/)
-  assert.equal(view.get('read').description, 'read')
+  assert.match(view.get('edit').description, /single targeted edit/)
+  assert.match(view.get('edit').description, /prefer `edit`\/`multi_edit` over scripted rewrites/)
+  assert.match(view.get('write').description, /prefer `edit` or `multi_edit` for targeted changes/)
+  assert.match(view.get('bash').description, /slow build, test, broad search, or multi-step script/)
+  assert.match(view.get('bash').description, /Keep it foreground if all remaining work depends on the result/)
+  assert.match(view.get('bash').description, /Use `tool_gateway` for `job_output` when the notice requests it/)
+  assert.match(view.get('read').description, /independent files in the same step/)
   // Registry definitions stay untouched: the gateway catalog and other Agents
   // must keep reading the originals.
   for (const tool of defs) assert.equal(f.tools.schemas().find(entry => entry.name === tool.name).description, tool.description)

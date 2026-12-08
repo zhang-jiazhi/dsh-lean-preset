@@ -267,18 +267,29 @@ export function compactEvent(value) {
     case 'tool/call':
       return { type, seq, data: { callId: data.callId, name: data.name, arguments: data.arguments, turn: data.turn, step: data.step } }
     case 'tool/result': {
-      const message = data.message ?? {}
-      const text = messageText(message)
+      const derived = toolResultDerived(data)
+      const text = toolResultText(data)
       const exit = /\[exit code: (-?\d+)\]/.exec(text)
       return {
         type,
         seq,
+        time: value.time,
         data: {
-          toolCallId: data.toolCallId,
-          message: { toolCallId: message.toolCallId, isError: message.isError === true },
+          toolCallId: derived.callId,
+          message: { toolCallId: derived.callId, isError: derived.isError },
+          // Keep the durable child identities, not the (potentially huge) body.
+          ...(derived.batch?.source === 'metadata' ? { meta: { gatewayCalls: derived.batch.items } } : {}),
+          derivedToolResult: derived,
           result: {
             exitCode: exit === null ? null : Number(exit[1]),
+            // The compact event drops the text body, so every gateway statistic
+            // that used to be regexed out of it must be derived here. Otherwise
+            // `--json`/CLI totals silently disagree with the full path.
             noMatch: /No gateway-eligible tools match/.test(text),
+            unknownTool: /Unknown tool "|is not gateway-eligible|cannot call itself/.test(text),
+            missingArgument: /Provide a non-empty query|Provide the exact tool name|Provide top-level/.test(text),
+            unknownAction: /Unknown action:/.test(text),
+            batchFailedItems: derived.batch?.failedItems ?? null,
           },
         },
       }
@@ -408,7 +419,99 @@ const messageText = message => asArray(message?.content)
   .map(block => (block?.type === 'text' ? asString(block.text) : ''))
   .join('\n')
 
-const resultIsError = message => message?.isError === true
+/** Only known envelope text paths; never recurse through business value/content. */
+export function toolResultText(data = {}) {
+  data ??= {}
+  return [...new Set([data.message, data.result, data].map(body => {
+    if (typeof body === 'string') return body
+    return [asString(body?.text), messageText(body), asString(body?.error?.message), asString(body?.error)]
+      .filter(Boolean).join('\n')
+  }).filter(Boolean))].join('\n')
+}
+
+const explicitError = error => (typeof error === 'string' && error.length > 0)
+  || (isObject(error) && Boolean(error.message || error.code || error.info?.code))
+const codeString = value => typeof value === 'string' ? value : (typeof value === 'number' && Number.isFinite(value) ? String(value) : '')
+const envelopeCode = bodies => {
+  // Prefer structured error.info.code across envelopes, then the durable data.error.code.
+  for (const body of bodies) {
+    const code = codeString(body?.error?.info?.code)
+    if (code) return code
+  }
+  for (const body of bodies.slice().reverse()) {
+    const code = codeString(body?.error?.code)
+    if (code) return code
+  }
+  return '(no-code)'
+}
+
+export function toolErrorCategory(code, text) {
+  const value = `${code} ${text}`
+  if (/cancelled|canceled|取消|USER_CANCEL|ABORTED|AbortError/i.test(value)) return 'confirmation-cancelled'
+  if (/permission denied|permission.*reject|denied under|sandbox|access denied|权限|TOOL_REJECT|EPERM|EACCES|POLICY_DENIED/i.test(value)) return 'permission-policy-denied'
+  if (/Team tool|session.*not.*Team|team.*unavailable/i.test(value)) return 'team-session-routing'
+  if (/sleep|polling|poll guard/i.test(value)) return 'workflow-sleep-poll-guard'
+  if (/FS_NOT_FOUND|No such file or directory|ENOENT/i.test(value)) return 'fs-path-missing'
+  if (/FS_NOT_OBSERVED|file has not been read/i.test(value)) return 'fs-not-observed'
+  if (/FS_STALE_VERSION|file changed since it was read/i.test(value)) return 'fs-stale-version'
+  if (/FS_EDIT_NOT_FOUND|FS_PATCH_MISMATCH|FS_AMBIGUOUS_EDIT|old_string|hunk.*(?:not|match)|patch.*mismatch/i.test(value)) return 'fs-edit-match'
+  if (/missing canonical|outcome unknown|protocol error/i.test(value)) return 'batch-protocol-outcome-unknown'
+  if (/Unknown tool|not gateway-eligible|cannot call itself|TOOL_NOT_FOUND/i.test(value)) return 'tool-routing-not-found'
+  if (/Unknown action|Provide a non-empty query|Provide the exact tool name|Provide top-level|must be|requires both|supply both|Expected |Required|Invalid (?:tool )?(?:argument|input)|validation|JSON|argument|schema|not an object|additionalProperties|params object/i.test(value)) return 'arguments-validation'
+  if (/timed out|timeout|ETIMEDOUT|ECONN|ENOTFOUND|network|fetch failed|socket|rate limit/i.test(value)) return 'transport-service'
+  if (/is not a function|TypeError|ReferenceError/i.test(value)) return 'runtime-type-error'
+  return 'other-tool-failure'
+}
+
+/** Shared full/compact/report result semantics. Durable metadata wins over display markers. */
+export function toolResultDerived(data = {}) {
+  data ??= {}
+  if (isObject(data.derivedToolResult)) return data.derivedToolResult
+  const bodies = [data.message, data.result, data].filter(isObject)
+  const flags = bodies.map(body => body.isError).filter(flag => typeof flag === 'boolean')
+  const isError = flags.includes(true) || (flags.length === 0 && bodies.some(body => explicitError(body.error)))
+  const text = toolResultText(data)
+  const errorCode = isError ? envelopeCode(bodies) : null
+  const errorCategory = isError ? toolErrorCategory(errorCode, text) : null
+  // These are envelope paths, not a recursive search into business output.
+  const candidates = [data.meta?.gatewayCalls, data.message?.meta?.gatewayCalls, data.result?.meta?.gatewayCalls,
+    data.gatewayCalls, data.message?.gatewayCalls, data.result?.gatewayCalls]
+  const metadata = candidates.find(Array.isArray)
+  let batch = null
+  if (metadata !== undefined) {
+    const items = metadata.map((item, index) => {
+      const status = asString(item?.status) || 'unknown'
+      const code = status === 'error' ? envelopeCode([item]) : null
+      return {
+        index: typeof item?.index === 'number' ? item.index : index,
+        name: asString(item?.name) || '?', status,
+        ...(typeof item?.outcome === 'string' ? { outcome: item.outcome } : {}),
+        errorCode: code,
+        errorCategory: status === 'error' ? toolErrorCategory(code, [asString(item?.message), toolResultText(item)].join('\n')) : null,
+      }
+    })
+    batch = { source: 'metadata', items, totalItems: items.length,
+      failedItems: items.filter(item => item.status === 'error').length,
+      unknownItems: items.filter(item => item.outcome === 'unknown').length }
+  } else {
+    const marker = /BATCH PARTIAL FAILURE: (\d+)\/(\d+) calls failed/.exec(text)
+    const allFailed = /batch failed: all (\d+) call\(s\) failed/i.exec(text)
+    if (marker !== null || allFailed !== null) {
+      const totalItems = Number(marker?.[2] ?? allFailed[1])
+      const failedItems = Number(marker?.[1] ?? allFailed[1])
+      const sections = [...text.matchAll(/## ([^\n]+)\nERROR: ([\s\S]*?)(?=\n## |$)/g)]
+      const items = sections.slice(0, failedItems).map(([ , name, body], index) => ({
+        index, name, status: 'error', ...(/outcome unknown|missing canonical/i.test(body) ? { outcome: 'unknown' } : {}),
+        errorCode: '(no-code)', errorCategory: toolErrorCategory('(no-code)', body),
+      }))
+      const unknownItems = items.filter(item => item.outcome === 'unknown').length
+        || (failedItems > 0 && /outcome unknown|missing canonical/i.test(text) ? 1 : 0)
+      batch = { source: 'text', items, totalItems, failedItems, unknownItems }
+    }
+  }
+  return { callId: asString(data.message?.toolCallId) || asString(data.result?.toolCallId) || asString(data.toolCallId) || asString(data.callId),
+    isError, errorCode, errorCategory, batch }
+}
 
 const GATEWAY_ACTIONS = new Set(['search', 'describe', 'call', 'list'])
 
@@ -422,11 +525,12 @@ const parseArguments = raw => {
   }
 }
 
-const gatewayErrorKind = (action, text) => {
-  if (/No gateway-eligible tools match/.test(text)) return 'search-no-match'
-  if (/Provide a non-empty query|Provide the exact tool name/.test(text)) return 'missing-argument'
-  if (/Unknown tool "|is not gateway-eligible|cannot call itself/.test(text)) return 'unknown-tool'
-  if (/Unknown action:/.test(text)) return 'unknown-action'
+const gatewayErrorKind = (action, text, flags = {}) => {
+  // The compact event has no text body; `flags` carries the same predicates.
+  if (flags.noMatch === true || /No gateway-eligible tools match/.test(text)) return 'search-no-match'
+  if (flags.missingArgument === true || /Provide a non-empty query|Provide the exact tool name|Provide top-level/.test(text)) return 'missing-argument'
+  if (flags.unknownTool === true || /Unknown tool "|is not gateway-eligible|cannot call itself/.test(text)) return 'unknown-tool'
+  if (flags.unknownAction === true || /Unknown action:/.test(text)) return 'unknown-action'
   return action === 'call' ? 'call-failed' : `${action || 'gateway'}-failed`
 }
 
@@ -443,7 +547,18 @@ const emptyGateway = () => ({
    * failure is not invisible to the error-rate discussion.
    */
   batchPartialFailures: 0,
+  batchFailedResults: 0,
   batchFailedItems: 0,
+  batchUnknownItems: 0,
+  batchResults: 0,
+  batchResultItems: 0,
+  batchItemStatuses: {},
+  batchChildTools: {},
+  batchErrorCodes: {},
+  batchErrorCategories: {},
+  /** Batch-form (`calls[]`) calls and the items they carried. */
+  batchCalls: 0,
+  batchItems: 0,
   acquisitions: 0,
   sequences: 0,
   sequenceLengths: [],
@@ -545,11 +660,10 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
   let duplicateResults = 0
   for (const event of events) {
     if (event.type !== 'tool/result') continue
-    const message = event.data?.message ?? {}
-    const callId = asString(message.toolCallId) || asString(event.data?.toolCallId)
-    if (callId.length === 0) {
+    const derived = toolResultDerived(event.data)
+    const callId = derived.callId || Symbol('anonymous-result')
+    if (derived.callId.length === 0) {
       degrade.push('tool-result-without-id')
-      continue
     }
     if (results.has(callId)) {
       duplicateResults += 1
@@ -557,11 +671,18 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
     }
     results.set(callId, {
       seq: asNumber(event.seq),
-      isError: resultIsError(message),
-      text: messageText(message),
+      ...derived,
+      text: toolResultText(event.data),
       // undefined means "not pre-computed"; null means "no exit marker seen".
       exitCode: event.data?.result?.exitCode,
       noMatch: event.data?.result?.noMatch,
+      // The compact path carries derived flags instead of the text body.
+      flags: {
+        noMatch: event.data?.result?.noMatch,
+        unknownTool: event.data?.result?.unknownTool,
+        missingArgument: event.data?.result?.missingArgument,
+        unknownAction: event.data?.result?.unknownAction,
+      },
     })
   }
   const orderedCalls = [...calls.values()].sort((a, b) => a.seq - b.seq)
@@ -577,10 +698,21 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
       call.resultSeq = result.seq
       call.exitCode = result.exitCode
       call.noMatch = result.noMatch
+      call.resultFlags = result.flags
+      call.batch = result.batch
     }
   }
   const resolved = orderedCalls.filter(call => call.isError !== null)
-  const toolErrors = resolved.filter(call => call.isError === true).length
+  const returned = [...results.values()]
+  const toolErrors = returned.filter(result => result.isError === true).length
+  const unionFailures = returned.filter(result => result.isError === true || result.batch?.failedItems > 0).length
+  const errorCodes = {}
+  const errorCategories = {}
+  for (const result of returned) {
+    if (!result.isError) continue
+    errorCodes[result.errorCode] = (errorCodes[result.errorCode] ?? 0) + 1
+    errorCategories[result.errorCategory] = (errorCategories[result.errorCategory] ?? 0) + 1
+  }
   if (pendingCalls > 0) degrade.push(`calls-without-result:${pendingCalls}`)
   if (duplicateResults > 0) degrade.push(`duplicate-result-events:${duplicateResults}`)
   if (duplicateCalls > 0) degrade.push(`duplicate-call-events:${duplicateCalls}`)
@@ -693,9 +825,16 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
     }
     const args = parseArguments(call.arguments)
     if (args === null) degrade.push('gateway-unparseable-arguments')
-    const action = asString(args?.action) || '(missing)'
+    const batchItems = Array.isArray(args?.calls) ? args.calls : null
+    // Batch form omits `action` (the gateway derives call from calls[]), so it
+    // must be counted as a call, not as an unknown action.
+    const action = asString(args?.action) || (batchItems === null ? '(missing)' : 'call')
     if (GATEWAY_ACTIONS.has(action)) gateway.actions[action] += 1
     else gateway.actions.other += 1
+    if (batchItems !== null) {
+      gateway.batchCalls += 1
+      gateway.batchItems += batchItems.length
+    }
     const adjacent = index > 0 && orderedCalls[index - 1].name === GATEWAY_TOOL
     if (!adjacent) {
       closeSequence()
@@ -709,14 +848,10 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
     const noMatch = action === 'search'
       && (call.noMatch === undefined ? /No gateway-eligible tools match/.test(asString(call.resultText)) : call.noMatch)
     if (noMatch) gateway.noMatchSearches += 1
-    const batchFailure = /BATCH PARTIAL FAILURE: (\d+)\/(\d+) calls failed/.exec(asString(call.resultText))
-    if (batchFailure !== null) {
-      gateway.batchPartialFailures += 1
-      gateway.batchFailedItems += Number(batchFailure[1])
-    }
+    const batchFailedItems = call.batch?.failedItems ?? 0
     if (call.isError === true) {
       gateway.errors += 1
-      const kind = gatewayErrorKind(action, asString(call.resultText))
+      const kind = gatewayErrorKind(action, asString(call.resultText), call.resultFlags)
       gateway.errorKinds[kind] = (gateway.errorKinds[kind] ?? 0) + 1
     }
     // Any gateway call issued right after a failed or missed one is a retry.
@@ -726,8 +861,22 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
     if (call.isError === false && action === 'call') {
       gateway.acquisitions += 1
       sequence.endedWithSuccess = true
-      const capability = asString(args?.name) || '(missing)'
-      gateway.capabilities[capability] = (gateway.capabilities[capability] ?? 0) + 1
+      if (batchItems !== null) {
+        // A fully successful batch acquired every name it carried. A partially
+        // failed one cannot be attributed from the text alone (the failure line
+        // names a count, not a tool), so the batch is counted but its names are
+        // not invented as successful acquisitions.
+        const acquired = call.batch?.source === 'metadata'
+          ? call.batch.items.filter(item => item.status === 'ok' && item.outcome !== 'unknown')
+          : (batchFailedItems === 0 ? batchItems : [])
+        for (const item of acquired) {
+          const capability = asString(item?.name) || '(missing)'
+          gateway.capabilities[capability] = (gateway.capabilities[capability] ?? 0) + 1
+        }
+      } else {
+        const capability = asString(args?.name) || '(missing)'
+        gateway.capabilities[capability] = (gateway.capabilities[capability] ?? 0) + 1
+      }
       if (previousGateway !== null && previousWasAdjacent && previousGateway.action === 'search') {
         gateway.searchThenCall += 1
       } else {
@@ -738,6 +887,27 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
     previousWasAdjacent = true
   }
   closeSequence()
+  // Result-level statistics also include returned results with no surviving call.
+  for (const result of returned) {
+    const batch = result.batch
+    if (batch === null) continue
+    gateway.batchResults += 1
+    gateway.batchResultItems += batch.totalItems
+    gateway.batchFailedResults += Number(batch.failedItems > 0)
+    gateway.batchPartialFailures += Number(batch.failedItems > 0 && !result.isError)
+    gateway.batchFailedItems += batch.failedItems
+    gateway.batchUnknownItems += batch.unknownItems
+    for (const item of batch.items) {
+      gateway.batchItemStatuses[item.status] = (gateway.batchItemStatuses[item.status] ?? 0) + 1
+      const child = gateway.batchChildTools[item.name] ??= { results: 0, errors: 0, unknown: 0 }
+      child.results += 1
+      child.errors += Number(item.status === 'error')
+      child.unknown += Number(item.outcome === 'unknown')
+      if (item.status !== 'error') continue
+      gateway.batchErrorCodes[item.errorCode] = (gateway.batchErrorCodes[item.errorCode] ?? 0) + 1
+      gateway.batchErrorCategories[item.errorCategory] = (gateway.batchErrorCategories[item.errorCategory] ?? 0) + 1
+    }
+  }
   if (gateway.calls > 0) {
     gateway.callsPerAcquisition = gateway.acquisitions > 0 ? gateway.calls / gateway.acquisitions : null
     gateway.avgSequenceLength = gateway.sequences > 0 ? gateway.calls / gateway.sequences : null
@@ -819,9 +989,14 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
     duplicateResults,
     duplicateCalls,
     pendingCalls,
-    resolvedResults: resolved.length,
+    resolvedResults: results.size,
+    matchedResults: resolved.length,
     toolErrors,
-    errorRate: resolved.length > 0 ? toolErrors / resolved.length : null,
+    errorRate: results.size > 0 ? toolErrors / results.size : null,
+    unionFailures,
+    failureRate: results.size > 0 ? unionFailures / results.size : null,
+    errorCodes,
+    errorCategories,
     firstTool: firstCall === null ? null : { name: firstCall.name, isError: firstCall.isError, seq: firstCall.seq },
     toolCounts,
     toolErrorCounts,
@@ -925,6 +1100,20 @@ function summarizeSet(sessions) {
     toolCalls: sumField(withPhase, session => session.toolCalls),
     resolvedResults: sumField(withPhase, session => session.resolvedResults),
     toolErrors: sumField(withPhase, session => session.toolErrors),
+    unionFailures: sumField(withPhase, session => session.unionFailures),
+    failureRate: (() => {
+      const returned = sumField(withPhase, session => session.resolvedResults)
+      return returned > 0 ? sumField(withPhase, session => session.unionFailures) / returned : null
+    })(),
+    resultSessions: withPhase.filter(session => session.resolvedResults > 0).length,
+    batchResults: sumField(withPhase, session => session.gateway.batchResults),
+    batchItems: sumField(withPhase, session => session.gateway.batchResultItems),
+    batchFailedResults: sumField(withPhase, session => session.gateway.batchFailedResults),
+    partialBatches: sumField(withPhase, session => session.gateway.batchPartialFailures),
+    batchFailedItems: sumField(withPhase, session => session.gateway.batchFailedItems),
+    batchUnknownItems: sumField(withPhase, session => session.gateway.batchUnknownItems),
+    errorCodes: withPhase.reduce((acc, session) => mergeCounts(acc, session.errorCodes ?? {}), {}),
+    errorCategories: withPhase.reduce((acc, session) => mergeCounts(acc, session.errorCategories ?? {}), {}),
     errorRate: (() => {
       const resolved = sumField(withPhase, session => session.resolvedResults)
       return resolved > 0 ? sumField(withPhase, session => session.toolErrors) / resolved : null
@@ -967,7 +1156,7 @@ function summarizeSet(sessions) {
 export function aggregateSessions(sessions, options = {}) {
   const byOrigin = {}
   for (const origin of ['main', 'subagent']) {
-    const subset = sessions.filter(session => session.origin === origin)
+    const subset = sessions.filter(session => (session.origin === 'subagent' ? 'subagent' : 'main') === origin)
     if (subset.length > 0) byOrigin[origin] = summarizeSet(subset)
   }
   const withTokens = sessions.filter(session => session.tokens.matched > 0)
@@ -1001,7 +1190,19 @@ export function aggregateSessions(sessions, options = {}) {
         mergeCounts(errorKinds, session.gateway.errorKinds)
         gateway.noMatchSearches += session.gateway.noMatchSearches
         gateway.batchPartialFailures += session.gateway.batchPartialFailures
+        gateway.batchFailedResults += session.gateway.batchFailedResults ?? 0
         gateway.batchFailedItems += session.gateway.batchFailedItems
+        gateway.batchUnknownItems += session.gateway.batchUnknownItems ?? 0
+        gateway.batchResults += session.gateway.batchResults ?? 0
+        gateway.batchResultItems += session.gateway.batchResultItems ?? 0
+        mergeCounts(gateway.batchItemStatuses, session.gateway.batchItemStatuses ?? {})
+        mergeCounts(gateway.batchErrorCodes, session.gateway.batchErrorCodes ?? {})
+        mergeCounts(gateway.batchErrorCategories, session.gateway.batchErrorCategories ?? {})
+        for (const [name, counts] of Object.entries(session.gateway.batchChildTools ?? {})) {
+          mergeCounts(gateway.batchChildTools[name] ??= { results: 0, errors: 0, unknown: 0 }, counts)
+        }
+        gateway.batchCalls += session.gateway.batchCalls
+        gateway.batchItems += session.gateway.batchItems
         gateway.acquisitions += session.gateway.acquisitions
         gateway.sequences += session.gateway.sequences
         gateway.sequenceLengths.push(...session.gateway.sequenceLengths)
@@ -1171,6 +1372,7 @@ export function renderText(report, options = {}) {
   lines.push('')
   lines.push('== totals ==')
   lines.push(`turns ${aggregate.turns} · requests ${aggregate.requests} · tool calls ${aggregate.toolCalls} · results ${aggregate.resolvedResults} · errors ${aggregate.toolErrors} (${pct(aggregate.errorRate)})`)
+  lines.push(`outer OR batch failures ${aggregate.unionFailures} (${pct(aggregate.failureRate)}) · sessions with returned results ${aggregate.resultSessions}`)
   lines.push(`bootstrap requests ${aggregate.bootstrapRequests} · promoted requests ${aggregate.promotedRequests}`)
   lines.push(`bash calls ${aggregate.shellCalls} · non-zero exit ${aggregate.shellNonZeroExit} (${pct(aggregate.shellNonZeroExitRate)})`)
   lines.push(`tokens (matched ${aggregate.sessionsWithTokens} sessions): input ${aggregate.tokens.input} · output ${aggregate.tokens.output} · cacheRead ${aggregate.tokens.cacheRead}`)
@@ -1214,12 +1416,18 @@ export function renderText(report, options = {}) {
   const gateway = aggregate.gatewaySummary
   lines.push(`  calls ${gateway.calls} across ${gateway.sessionsUsingGateway} sessions · actions search=${gateway.actions.search} describe=${gateway.actions.describe} call=${gateway.actions.call} list=${gateway.actions.list} other=${gateway.actions.other}`)
   lines.push(`  errors ${gateway.errors} (${pct(gateway.calls > 0 ? gateway.errors / gateway.calls : null)}) · kinds ${JSON.stringify(gateway.errorKinds)}`)
-  if (gateway.batchPartialFailures > 0) {
-    lines.push(`  batch partial failures ${gateway.batchPartialFailures} calls · ${gateway.batchFailedItems} failed items (outer isError stays false)`)
+  if (gateway.batchCalls > 0 || gateway.batchResults > 0) {
+    lines.push(`  batch calls ${gateway.batchCalls} · requested items ${gateway.batchItems} · returned batches ${gateway.batchResults} / items ${gateway.batchResultItems}`)
+    lines.push(`  failed batches ${gateway.batchFailedResults} · partial failures with outer success ${gateway.batchPartialFailures} · failed items ${gateway.batchFailedItems} · outcome unknown items ${gateway.batchUnknownItems}`)
   }
   lines.push(`  acquisitions ${gateway.acquisitions} · callsPerAcquisition ${fmt(gateway.callsPerAcquisition, 2)} · sequences ${gateway.sequences} avgLength ${fmt(gateway.avgSequenceLength, 2)} maxLength ${fmt(gateway.maxSequenceLength)}`)
   lines.push(`  searchThenCall ${gateway.searchThenCall} (${pct(gateway.searchThenCallShare)} of acquisitions) · callWithoutSearch ${gateway.callWithoutSearch} · failedThenRetry ${gateway.failedThenRetry}`)
   lines.push(`  concentration: top session ${gateway.concentration.topSession?.id ?? 'n/a'} ${pct(gateway.concentration.topSessionShare)} · top3 ${pct(gateway.concentration.top3Share)}`)
+  for (const [heading, counts] of [['error codes', aggregate.errorCodes], ['error categories', aggregate.errorCategories]]) {
+    lines.push('')
+    lines.push(`== ${heading} (outer failures, top ${top}) ==`)
+    for (const [key, count] of sortedCounts(counts).slice(0, top)) lines.push(`  ${key.padEnd(32)} ${count}`)
+  }
   lines.push('')
   lines.push('== data quality ==')
   for (const [key, value] of Object.entries(aggregate.dataQuality)) {

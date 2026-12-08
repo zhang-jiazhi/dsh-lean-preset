@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { apply as bootstrap } from '../tool-bootstrap.mjs'
-import { runtime, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from './runtime-helper.mjs'
+import { runtime, mountAgentLoopTestDependencies, mountAgentLoopTestHarness, captureTools, executableTool, toolSchemas, composableTools } from './runtime-helper.mjs'
 
 const { Context } = await runtime('@deepseek-ai/cordis')
 const { LlmAdapter } = await runtime('@deepseek-ai/dsh-llm')
-const { PtcExecutor } = await runtime('@deepseek-ai/dsh-tool-executor-ptc')
+const { ToolsService } = await runtime('@deepseek-ai/dsh-tools')
+const composable = typeof ToolsService.prototype.setRoot === 'function'
+const ptcModule = await runtime(composable ? '@deepseek-ai/dsh-tool-registry-ptc' : '@deepseek-ai/dsh-tool-executor-ptc')
 
 const definition = name => ({
   name,
@@ -70,32 +72,45 @@ test('real ToolsService isolates resolve state and hides a late registration', a
   await right.whenIdle()
 
   const visible = async agent => {
-    const resolved = await ctx.tools.resolve({ agent, signal: new AbortController().signal })
+    const resolved = await captureTools(ctx.tools, agent)
     return [...resolved.view(agent).keys()].sort()
   }
   assert.deepEqual(leftAdapter.requests[0].map(tool => tool.name).sort(), ['bash', 'tool_gateway'])
   assert.deepEqual(rightAdapter.requests[0].map(tool => tool.name).sort(), ['bash', 'tool_gateway'])
   assert.deepEqual(await visible(left), ['bash', 'read', 'tool_gateway'])
   assert.deepEqual(await visible(right), ['bash', 'tool_gateway'])
-  assert.equal(ctx.tools.executable('bash'), undefined)
-  assert.equal(left.ctx.tools.executable('bash', left)?.name, 'bash')
-  assert.equal(left.ctx.tools.executable('browser_click', left), undefined)
+  // alpha.3 selects a separate root per LEAN Agent; its unscoped deployment root stays intact.
+  assert.equal(executableTool(ctx.tools, 'bash')?.name, composableTools(ctx.tools) ? 'bash' : undefined)
+  assert.equal(executableTool(left.ctx.tools, 'bash', left)?.name, 'bash')
+  assert.equal(executableTool(left.ctx.tools, 'browser_click', left), undefined)
 
-  // 2026-10-31: edit/write carry the read-evidence hint in the resolve view
-  // (a `read` hint was measured as no-effect and reverted), while registry
-  // definitions stay untouched for gateway catalogs and other Agents.
-  const hinted = await ctx.tools.resolve({ agent: left, signal: new AbortController().signal })
-  assert.equal(hinted.view(left).get('read').description, 'read')
-  assert.equal(ctx.tools.schemas(left).find(tool => tool.name === 'read').description, 'read')
+  // 并行读取提示只出现在该 Agent 的模型视图，不能改写原始注册表。
+  const hinted = await captureTools(ctx.tools, left)
+  assert.match(hinted.view(left).get('read').description, /independent files in the same step/)
+  assert.equal(toolSchemas(ctx.tools, left).find(tool => tool.name === 'read').description, 'read')
 
   ctx.tools.register(definition('late_tool'))
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(await visible(left), ['bash', 'read', 'tool_gateway'])
   assert.deepEqual(await visible(right), ['bash', 'tool_gateway'])
-  assert.equal(left.ctx.tools.executable('late_tool', left), undefined)
-  assert.equal(right.ctx.tools.executable('late_tool', right), undefined)
+  assert.equal(executableTool(left.ctx.tools, 'late_tool', left), undefined)
+  assert.equal(executableTool(right.ctx.tools, 'late_tool', right), undefined)
 
-  const ptc = new PtcExecutor({
+  if (composable) {
+    const ptc = new ptcModule.PtcToolRegistry(ctx, {
+      name: 'run_code',
+      runtime: { language: 'typescript', programFormat: 'function-body', executionInstructions: '', sandboxMode: 'read-only' },
+    })
+    ptc.include({ get: (name, scope) => ctx.tools.get(name, scope), getAll: scope => ctx.tools.getAll(scope) })
+    assert.equal(ptc.getAll()[0].name, 'run_code')
+    assert.equal(ptc.get('run_code')?.name, 'run_code')
+    assert.equal(ptc.bindings(left).find(tool => tool.name === 'bash')?.name, 'bash')
+    assert.equal(ptc.bindings(left).find(tool => tool.name === 'browser_click'), undefined)
+    assert.equal(ptc.get('browser_click'), undefined)
+    return
+  }
+
+  const ptc = new ptcModule.PtcExecutor({
     tools: ctx.tools,
     systemPrompt: { getSectionOrder: () => 0 },
     on: () => {},

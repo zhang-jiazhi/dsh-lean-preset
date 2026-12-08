@@ -1,17 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { apply } from '../skill-search.mjs'
-import { runtimeRequire } from './runtime-helper.mjs'
+import { runtime, runtimeRequire } from './runtime-helper.mjs'
 
-const resolve = runtimeRequire.resolve
-const runtimeResolve = createRequire(resolve('@deepseek-ai/dsh-session')).resolve
-const { Session, SESSION_FORMAT_VERSION } = await import(pathToFileURL(resolve('@deepseek-ai/dsh-session')).href)
+const { Session, SESSION_FORMAT_VERSION } = await runtime('@deepseek-ai/dsh-session')
 const { createInboxStub } = await import('./runtime-helper.mjs')
 let nextId = 0
 const fresh = () => Session.create(`skill-demand-${++nextId}`)
@@ -22,7 +14,7 @@ const fork = parent => {
   return Session.create(id, seed, { version: SESSION_FORMAT_VERSION, id, createdAt: Date.now(), isSeeded: true, origin: 'subagent', parentSession: parent.id }, seed.length)
 }
 
-function fixture() {
+function fixture(skills) {
   const definitions = new Map([
     ['brainstorming', { name: 'brainstorming', description: '澄清影响交付的关键未知', content: '# Clarify\nCORE_SKILL_V1' }],
     ['browser-shot', { name: 'browser-shot', description: '浏览器截图', content: 'BROWSER_BODY' }],
@@ -34,7 +26,7 @@ function fixture() {
   const ctx = {
     on: (name, hook) => hooks.set(name, hook),
     tools: { register: tool => tools.set(tool.name, tool) },
-    skills: {
+    skills: skills ?? {
       list: async options => { calls.push(['list', options]); return [...definitions.values()] },
       get: async (name, options) => { calls.push(['get', options]); return definitions.get(name) },
     },
@@ -69,6 +61,91 @@ test('skill discovery preserves AND matching and Chinese/English aliases without
   assert.equal(f.calls.filter(([method]) => method === 'get').length, 0)
   assert.equal(a.inbox.nextStep.length, 0)
   assert(f.calls.every(([, options]) => options.scope === a))
+})
+
+async function nativeInvocationFixture(t, summaryPolicy, bodyPolicy = () => summaryPolicy) {
+  const { Context } = await runtime('@deepseek-ai/cordis')
+  const { default: SkillRegistry } = await runtime('@deepseek-ai/dsh-skill')
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await ctx.plugin(SkillRegistry)
+  const skill = { name: 'probe-restricted', description: 'invocation probe', provider: 'policy-probe', source: 'custom' }
+  const reads = []
+  ctx.skills.registerProvider(() => ({
+    name: skill.provider,
+    list: async () => [{ ...skill, rank: 1, invocation: summaryPolicy }],
+    get: async candidate => {
+      reads.push(candidate.name)
+      const invocation = bodyPolicy()
+      return { ...skill, ...(invocation === undefined ? {} : { invocation }), content: 'RESTRICTED_BODY' }
+    },
+  }))
+  // Use the real registry without exposing a loader or audit helper to LEAN.
+  const f = fixture(ctx.skills)
+  return { ...f, reads, registry: ctx.skills }
+}
+
+const MODEL_ONLY = { modelInvocable: true, userInvocable: false }
+const USER_ONLY = { modelInvocable: false, userInvocable: true }
+
+test('native skill catalog discovery hides user-only entries without reading them', async t => {
+  const f = await nativeInvocationFixture(t, USER_ONLY)
+  f.registry.register({ name: 'probe-model', description: 'invocation probe', content: 'MODEL_BODY', source: 'runtime', invocation: MODEL_ONLY })
+  const a = f.agent()
+  const search = query => f.tools.get('skill_search').execute({ query }, { agent: a })
+  const result = await search('invocation probe')
+  assert.match(result.text, /Matching skills \(1\):\n- probe-model:/)
+  assert.doesNotMatch(result.text, /probe-restricted|RESTRICTED_BODY/)
+  assert.doesNotMatch((await search('probe-restricted')).text, /probe-restricted/)
+  assert.deepEqual(f.reads, [])
+  assert.equal((await f.registry.list()).find(skill => skill.name === 'probe-restricted').invocation.userInvocable, true)
+  assert.match((await f.load(a, 'probe-model')).text, /loaded; use/)
+  assert.match(a.inbox.nextStep[0].content[0].text, /MODEL_BODY/)
+})
+
+test('native user-only skills are denied before the body read, without confirming their names', async t => {
+  const f = await nativeInvocationFixture(t, USER_ONLY)
+  const a = f.agent()
+  const denied = await f.load(a, 'probe-restricted')
+  assert.deepEqual(f.reads, [])
+  assert.deepEqual(denied, await f.load(a, 'not-installed'))
+  assert.doesNotMatch(denied.text, /probe-restricted|RESTRICTED_BODY/)
+  assert.equal(a.inbox.nextStep.length, 0)
+})
+
+test('native skill loading checks the returned policy again after an allowed summary', async t => {
+  let bodyPolicy = USER_ONLY
+  const f = await nativeInvocationFixture(t, MODEL_ONLY, () => bodyPolicy)
+  const a = f.agent()
+  const missing = await f.load(a, 'not-installed')
+  for (const policy of [USER_ONLY, undefined]) {
+    bodyPolicy = policy
+    assert.deepEqual(await f.load(a, 'probe-restricted'), missing)
+    assert.equal(a.inbox.nextStep.length, 0)
+  }
+  assert.deepEqual(f.reads, ['probe-restricted', 'probe-restricted'])
+})
+
+test('missing policy from a native provider is not treated as a trusted legacy skill', async t => {
+  const f = await nativeInvocationFixture(t, undefined)
+  const a = f.agent()
+  const result = await f.tools.get('skill_search').execute({ query: 'invocation probe' }, { agent: a })
+  assert.doesNotMatch(result.text, /probe-restricted|RESTRICTED_BODY/)
+  assert.deepEqual(await f.load(a, 'probe-restricted'), await f.load(a, 'not-installed'))
+  assert.deepEqual(f.reads, [])
+  assert.equal(a.inbox.nextStep.length, 0)
+})
+
+test('skill_load turns a known SkillError code into actionable text', async () => {
+  const f = fixture()
+  f.ctx.skills.get = async () => {
+    const error = new Error('skill body unreadable')
+    error.code = 'SKILL_READ_FAILED'
+    throw error
+  }
+  const result = await f.load(f.agent())
+  assert.match(result.text, /could not be read/)
+  assert.match(result.text, /skill_search/)
 })
 
 test('tool descriptions do not require discovery or loading for every ordinary task', () => {
@@ -145,13 +222,17 @@ test('changed resource origin reloads even when the instruction body is identica
   assert.doesNotMatch(a.inbox.nextStep[0].content[0].text, /fixture\/one/)
 })
 
-test('real Session restore reuses a delivered version and fork starts independently', async () => {
+test('a restored session and a fork both reuse a version their surface already carries', async () => {
   const f = fixture()
   const a = f.agent()
   await f.load(a)
   f.commit(a)
   assert.match((await f.load(f.agent(restored(a.session)))).text, /already loaded unchanged/)
-  assert.match((await f.load(f.agent(fork(a.session)))).text, /loaded; use/)
+  // A fork copies the parent's surface, so the body is already in the child's
+  // context: `ownEvents()` misses it, but the derived message list does not.
+  const child = f.agent(fork(a.session))
+  assert.match((await f.load(child)).text, /already loaded unchanged/)
+  assert.equal(child.inbox.nextStep.length, 0)
 })
 
 test('pending instructions remain deduplicated after Session restore', async () => {
@@ -206,92 +287,4 @@ test('legacy unwrapped receipts refresh once and do not suppress updated instruc
   assert.match((await f.load(a)).text, /loaded; use/)
   f.commit(a)
   assert.match((await f.load(a)).text, /already loaded unchanged/)
-})
-
-test('production loop discovers a skill, loads it once and receives its changed version', { timeout: 10000 }, async t => {
-  const runtime = name => import(pathToFileURL(runtimeResolve(name)).href)
-  const runtimeRequire = createRequire(resolve('@deepseek-ai/dsh-session'))
-  const { Context } = await runtime('@deepseek-ai/cordis')
-  const { LlmAdapter } = await runtime('@deepseek-ai/dsh-llm')
-  const { default: SkillRegistry } = await runtime('@deepseek-ai/dsh-skill')
-  const { entryListSchema } = await runtime('@deepseek-ai/cordis-plugin-include')
-  const { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } = await import('./runtime-helper.mjs')
-  const { apply: bootstrap } = await import('../tool-bootstrap.mjs')
-  const { apply: discovery } = await import('../dev-tool-search.mjs')
-  const corePlugin = await import('../rules-hybrid-entry.mjs')
-  // 读**生效**的配置（lean.patch.yml），而不是目录里那份 0.1.7 已不再加载的
-  // agent.cordis.yml —— 否则测试验的是一份死配置，通过与否都不反映实际装配。
-  // lean.patch.yml 是 cordis patch：顶层是 `- insert:`，预设本体在
-  // preset-lean 的 config.plugins 里。
-  const rows = runtimeRequire('js-yaml').load(await readFile(new URL('../lean.patch.yml', import.meta.url), 'utf8'), { schema: entryListSchema })
-  const plugins = rows.flatMap(row => row.insert ?? []).find(row => row.id === 'preset-lean').config.plugins
-  const entry = plugins.find(row => row.id === 'skill-search').name
-  // Same as the rule-search mount: the live config decides which entry is
-  // loaded, and that filename is versioned to bypass the ESM cache.
-  assert.match(entry, /^@local\/dsh-agent-preset-lean\/skills-on-demand-entry.*\.mjs$/)
-  const skillPlugin = await import(new URL(`../${entry.replace('@local/dsh-agent-preset-lean/', '')}`, import.meta.url).href)
-  const config = plugins.find(row => row.id === 'tool-bootstrap').config
-  const dir = await mkdtemp(join(tmpdir(), 'skill-loop-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
-  const rulesFile = join(dir, 'AGENTS.md')
-  await writeFile(rulesFile, '# Rules\n\n## 0. Core\n\n- AUTO_CORE_SENTINEL\n\n## 5. Coding\n\n> 适用：代码修改\n\n- UNLOADED_TOPIC_BODY\n')
-  const ctx = new Context()
-  const requests = []
-  class Adapter extends LlmAdapter {
-    async *stream(options) {
-      requests.push({ messages: structuredClone(options.messages), tools: structuredClone(options.tools) })
-      const n = requests.length
-      const name = n === 1 ? 'dev_tool_search' : [2, 3, 5].includes(n) ? 'skill_load' : null
-      if (name) {
-        const argumentsText = JSON.stringify(n === 1 ? { toolNames: ['skill_load'] } : { name: 'helper-skill' })
-        const block = { type: 'tool-call', id: `call-${n}`, name, arguments: argumentsText }
-        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-        yield { type: 'tool-call-delta', index: 0, id: block.id, name, argumentsDelta: argumentsText }
-        yield { type: 'block-end', index: 0, block }
-        yield { type: 'finish', reason: { kind: 'tool-calls' } }
-      } else {
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: 'done' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-      }
-    }
-  }
-  const textOf = request => request.messages.flatMap(message => typeof message.content === 'string' ? [{ text: message.content }] : (message.content ?? [])).map(block => block.text ?? '').join('\n')
-  try {
-    await mountAgentLoopTestDependencies(ctx)
-    await ctx.plugin(SkillRegistry)
-    ctx.llm.registerAdapter(['skill-test'], new Adapter())
-    const registerSkill = content => ctx.skills.register({ name: 'helper-skill', description: 'A narrowly scoped helper', content, source: 'runtime' })
-    const remove = registerSkill('SKILL_BODY_V1')
-    const dummyNames = new Set([...config.bootstrapTools, ...config.residentTools, ...config.compactionTools, 'unrelated-tool'])
-    for (const name of ['rule_load', 'dev_tool_search', 'skill_load', 'skill_search']) dummyNames.delete(name)
-    for (const name of dummyNames) ctx.tools.register({ name, description: name, parameters: { type: 'object', properties: {} }, output: { schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }, render: (_args, value) => [{ type: 'text', text: value.text }] }, execute: async () => ({ text: 'unused' }) })
-    await ctx.plugin({ name: 'test-bootstrap', apply: bootstrap }, config)
-    await ctx.plugin({ name: 'test-core', inject: corePlugin.inject, apply: corePlugin.apply }, { rulesFile })
-    await ctx.plugin({ name: 'test-skills', inject: skillPlugin.inject, apply: skillPlugin.apply })
-    await ctx.plugin({ name: 'test-discovery', inject: ['tools'], apply: discovery })
-    const harness = await mountAgentLoopTestHarness(ctx)
-    const agent = await harness.create('skill-loop-production', { provider: 'skill-test', model: 'fixture' })
-    const prompt = id => ({ id, role: 'user', content: [{ type: 'text', text: 'Use the helper when needed.' }], source: { kind: 'plugin', plugin: 'skill-test', form: 'notice', summary: 'input' } })
-    agent.followup(prompt('first'))
-    await agent.whenIdle()
-    assert.equal(requests.length, 4)
-    assert.match(textOf(requests[0]), /AUTO_CORE_SENTINEL/)
-    assert.doesNotMatch(textOf(requests[0]), /SKILL_BODY|UNLOADED_TOPIC_BODY/)
-    assert(!requests[0].tools.some(tool => tool.name === 'skill_load'))
-    assert(requests[1].tools.some(tool => tool.name === 'skill_load'))
-    assert.doesNotMatch(textOf(requests[1]), /SKILL_BODY/)
-    assert.equal(textOf(requests[2]).split('SKILL_BODY_V1').length - 1, 1)
-    assert.equal(textOf(requests[3]).split('SKILL_BODY_V1').length - 1, 1)
-    remove()
-    registerSkill('SKILL_BODY_V2')
-    agent.followup(prompt('updated'))
-    await agent.whenIdle()
-    assert.equal(requests.length, 6)
-    assert.equal(textOf(requests[5]).split('SKILL_BODY_V2').length - 1, 1)
-    assert.equal(textOf(requests[5]).split('AUTO_CORE_SENTINEL').length - 1, 1)
-    const receipts = agent.session.ownEvents().filter(event => event.type === 'user/message' && event.data.source?.kind === 'skill-invocation')
-    assert.equal(receipts.length, 2)
-  } finally { await ctx.fiber.dispose() }
 })

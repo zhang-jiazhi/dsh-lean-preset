@@ -3,10 +3,20 @@ import { test } from 'node:test'
 import { apply as gateway } from '../tool-gateway.mjs'
 import { markGatewayEligible } from '../gateway-policy.mjs?release=20261106-fixes'
 
-const registryView = (definitions, conditions = new Map()) => ({
-  visible: definitions,
-  registrations: new Map([...definitions].map(([name, definition]) => [name, { definition, when: conditions.get(name) }])),
-})
+const registryView = (definitions, conditions = new Map()) => {
+  let registrations = new Map()
+  return () => {
+    registrations = new Map([...definitions].map(([name, definition]) => {
+      const previous = registrations.get(name)
+      const when = conditions.get(name)
+      const registration = previous?.definition === definition && previous.when === when
+        ? previous
+        : { definition, when }
+      return [name, registration]
+    }))
+    return { visible: definitions, registrations }
+  }
+}
 
 const fixture = () => {
   let tool
@@ -51,7 +61,7 @@ const fixture = () => {
   for (const definition of definitions.values()) markGatewayEligible(definition)
   const tools = {
     register(value) { tool = value },
-    view() { return registryView(definitions) },
+    view: registryView(definitions),
     async execute(input) {
       executed.push(input)
       const name = input.calls[0]?.name
@@ -80,24 +90,32 @@ test('gateway exposes a fixed schema and lists hidden tools', async () => {
   const f = fixture()
   assert.equal(f.tool.name, 'tool_gateway')
   assert.deepEqual(f.tool.parameters.properties.action.enum, ['search', 'describe', 'call', 'list'])
-  // Search-first stays the absolute rule for unknown families; nothing in the
-  // schema may advertise skipping it (user requirement, see handoff §4.6).
-  assert.match(f.tool.description, /ALWAYS SEARCH FIRST: call action="search" with a short family\/keyword query before doing anything else/)
-  assert.doesNotMatch(f.tool.description, /Exact name already known/)
-  assert.doesNotMatch(f.tool.description, /no search needed/)
-  assert.match(f.tool.parameters.properties.action.description, /^Discovery first: search\./)
+  // Discovery is for unfamiliar capabilities, not a permission gate for names
+  // and input shapes already confirmed in this session. Match semantics, not copy.
+  const discovery = f.tool.description.split('\n').find(line => /unfamiliar/i.test(line))
+  assert.ok(discovery, 'unfamiliar tools must have search-first guidance')
+  assert.match(discovery, /(?:discover|search)[^.]*first/i)
+  assert.match(discovery, /action="search"/)
+  assert.match(f.tool.description, /exact names[^.\n]*input shapes/i)
+  assert.match(f.tool.description, /confirmed in this session[^.\n]*call(?:ed)? directly/i)
+  assert.doesNotMatch(f.tool.description, /ALWAYS SEARCH FIRST|before doing anything else/i)
+  assert.match(f.tool.description, /arguments[^.\n]*unknown[^.\n]*action="describe"/i)
+  assert.match(f.tool.description, /call[^.\n]*approval[^.\n]*policy/i)
   // The negative list must run ahead of the family index, or the model keeps
   // searching families the gateway can never serve.
   assert.match(f.tool.description, /NOT gateway tools/)
-  assert.match(f.tool.description, /list_agents\/send_message\/spawn_teammate/)
+  assert.match(f.tool.description, /list_agents\/send_message\/interrupt_agent/)
   // Routing matches the live catalog: workflow/goal/job families live behind
   // the gateway; subagent is resident at top level and gateway-reachable in a
   // child. The old text claimed the opposite and sent the model to a dead end.
   assert.doesNotMatch(f.tool.description, /subagent\/workflow; goal\/job/)
-  assert.match(f.tool.description, /workflow_\*; goal tools .*jobs \(job_list\/job_output\/job_kill\)/)
+  assert.match(f.tool.description, /workflow_\*; goal tools .*jobs \(job_output\/job_list\/job_kill/)
+  assert.match(f.tool.description, /bash\/read\/write\/edit\/apply_patch\/read_image/)
+  assert.match(f.tool.description, /batch \([^)]*aggregate visible tool results/)
   assert.match(f.tool.description, /`subagent` is resident at top level, `subagent_fork` is gateway-only there, and both are gateway-reachable from a delegation child/)
-  assert.ok(f.tool.description.indexOf('NOT gateway tools') < f.tool.description.indexOf('Family index'))
-  assert.match(f.tool.description, /Family index/)
+  assert.ok(f.tool.description.indexOf('NOT gateway tools') < f.tool.description.indexOf('Example families'))
+  assert.match(f.tool.description, /Example families \(availability varies by session/)
+  assert.doesNotMatch(f.tool.description, /session_send_message|propose_action|choro_\*/)
   assert.match(f.tool.description, /playwright/)
   assert.match((await f.tool.execute({ action: 'list' }, { agent: {} })).text, /hidden_read/)
   assert.match((await f.tool.execute({ action: 'search', query: 'hidden' }, { agent: {} })).text, /hidden_read/)
@@ -113,22 +131,101 @@ test('a search for directly visible tools names them instead of dead-ending', as
     output: { schema: { type: 'object' }, render: () => [] },
     execute: async () => ({}),
   })
-   f.tools.view = () => registryView(new Map([...f.definitions,
-      ['bash', resident('bash')],
-      ['list_agents', resident('list_agents')],
-      ['team_task_list', resident('team_task_list')],
-    ]))
-  const hit = await f.tool.execute({ action: 'search', query: 'list_agents team members' }, { agent: {} })
+  const definitions = new Map([...f.definitions,
+    ['bash', resident('bash')],
+    ['list_agents', resident('list_agents')],
+    ['team_task_list', resident('team_task_list')],
+  ])
+  f.tools.view = registryView(definitions)
+  const agent = { session: { requestHeader: () => ({ tools: ['bash', 'list_agents', 'team_task_list'].map(name => ({ name })) }) } }
+  const hit = await f.tool.execute({ action: 'search', query: 'list_agents team members' }, { agent })
   assert.match(hit.text, /No gateway-eligible tools match/)
   assert.match(hit.text, /list_agents/)
   assert.match(hit.text, /team_task_list/)
-  assert.match(hit.text, /Team tools are listed only when/)
-  assert.doesNotMatch(hit.text, /already visible in your tool list/)
+  assert.match(hit.text, /list_agents.*already visible in your tool list/)
+  assert.match(hit.text, /team_task_list.*already visible in your tool list/)
+  assert.doesNotMatch(hit.text, /Team tools are listed only when|unavailable/)
   assert.doesNotMatch(hit.text, /Try list/)
   assert.doesNotMatch(hit.text, /hidden_read/)
+  for (const action of ['describe', 'call']) {
+    await assert.rejects(
+      f.tool.execute({ action, name: 'list_agents', input: {} }, { agent }),
+      /list_agents.*not gateway-eligible and is already visible in your tool list/,
+    )
+  }
+  await assert.rejects(
+    f.tool.execute({ action: 'call', calls: [{ name: 'list_agents' }] }, { agent }),
+    /list_agents.*not gateway-eligible and is already visible in your tool list/,
+  )
 
   const miss = await f.tool.execute({ action: 'search', query: 'quux_zzz' }, { agent: {} })
   assert.equal(miss.text, 'No gateway-eligible tools match "quux_zzz". Try list.')
+})
+
+test('gateway search expands concatenated Chinese capability aliases', async () => {
+  const f = fixture()
+  const browserScreenshot = {
+    name: 'mcp__playwright-persist__browser_screenshot',
+    description: 'Capture a screenshot of a web page in a browser.',
+    parameters: { type: 'object', properties: {} },
+  }
+  markGatewayEligible(browserScreenshot)
+  f.definitions.set(browserScreenshot.name, browserScreenshot)
+
+  const browser = await f.tool.execute({ action: 'search', query: '浏览器截图' }, { agent: {} })
+  assert.match(browser.text, /mcp__playwright-persist__browser_screenshot/)
+  const image = await f.tool.execute({ action: 'search', query: '图片' }, { agent: {} })
+  assert.match(image.text, /hidden_image/)
+})
+
+test('task-tool discovery respects the current request scope', async () => {
+  const f = fixture()
+  const absent = { session: { requestHeader: () => ({ tools: [] }) } }
+  for (const query of ['todo_write', 'timeline_tasks', 'timeline tasks']) {
+    const result = await f.tool.execute({ action: 'search', query }, { agent: absent })
+    assert.match(result.text, /No task-tracking tool is exposed in this session\/scope/)
+    assert.match(result.text, /Do not retry the gateway/)
+    assert.match(result.text, /state progress in your reply or record it in a project file/)
+    assert.doesNotMatch(result.text, /Try list|todo_write if visible/)
+  }
+  await assert.rejects(
+    f.tool.execute({ action: 'call', name: 'todo_write', input: {} }, { agent: absent }),
+    /No task-tracking tool is exposed in this session\/scope.*Do not retry the gateway/,
+  )
+
+  const visibleTodo = { session: { requestHeader: () => ({ tools: [{ name: 'todo_write' }] }) } }
+  const result = await f.tool.execute({ action: 'search', query: 'timeline_tasks' }, { agent: visibleTodo })
+  assert.match(result.text, /todo_write.*already visible in your tool list/)
+  assert.doesNotMatch(result.text, /Do not retry the gateway/)
+  await assert.rejects(
+    f.tool.execute({ action: 'call', name: 'todo_write', input: {} }, { agent: visibleTodo }),
+    /todo_write.*already visible in your tool list/,
+  )
+})
+
+test('exact searches for resident tools take precedence over unrelated description matches', async () => {
+  const f = fixture()
+  const incidental = { name: 'hidden_notes', description: 'Summarize output from bash and todo_write.' }
+  markGatewayEligible(incidental)
+  f.definitions.set(incidental.name, incidental)
+  const caller = (...names) => ({ session: { requestHeader: () => ({ tools: names.map(name => ({ name })) }) } })
+  for (const name of ['bash', 'todo_write']) {
+    const result = await f.tool.execute({ action: 'search', query: name }, { agent: caller(name) })
+    assert.match(result.text, /already visible.*call it directly/)
+    assert.doesNotMatch(result.text, /hidden_notes/)
+  }
+  const absent = await f.tool.execute({ action: 'search', query: 'todo_write' }, { agent: caller() })
+  assert.match(absent.text, /No task-tracking tool is exposed/)
+  assert.doesNotMatch(absent.text, /hidden_notes/)
+  for (const args of [
+    { action: 'describe', name: 'bash' },
+    { action: 'call', name: 'bash' },
+    { action: 'call', calls: [{ name: 'bash' }] },
+  ]) {
+    await assert.rejects(f.tool.execute(args, { agent: caller('bash') }), /already visible.*call it directly/)
+  }
+  const available = await f.tool.execute({ action: 'search', query: incidental.name }, { agent: caller() })
+  assert.match(available.text, /^- hidden_notes:/)
 })
 
 test('searching absent Team wait tools explains ordinary result delivery without inventing visibility', async () => {
@@ -138,7 +235,7 @@ test('searching absent Team wait tools explains ordinary result delivery without
   markGatewayEligible(delegate)
   for (const name of ['wait_agent', 'send_message']) {
     const hit = await f.tool.execute({ action: 'search', query: name }, { agent: {} })
-    assert.match(hit.text, /Team tool/)
+    assert.match(hit.text, /Team-only tool/)
     assert.match(hit.text, /end your turn/)
     assert.match(hit.text, /subagent id as a job id/)
     assert.doesNotMatch(hit.text, /already visible|Try list/)
@@ -171,7 +268,7 @@ test('mixed resident and gated Team searches keep the two routing claims separat
   f.definitions.set('bash', { name: 'bash', description: 'Run commands.' })
   const hit = await f.tool.execute({ action: 'search', query: 'bash, wait_agent' }, { agent: {} })
   assert.match(hit.text, /bash is already visible/)
-  assert.match(hit.text, /"wait_agent" is a Team tool/)
+  assert.match(hit.text, /"wait_agent" is a Team-only tool/)
   assert.doesNotMatch(hit.text, /wait_agent (?:is|are) already visible/)
 })
 
@@ -215,6 +312,110 @@ test('missing canonical results are protocol errors, never successful empty outp
   assert.match((await f.tool.execute({ action: 'call', name: 'hidden_read', input: {} }, { agent: {} })).text, /completed with no output/)
 })
 
+test('partial batches keep successful content without recommending blind retries of unknown outcomes', async () => {
+  const f = fixture()
+  const image = { type: 'image', attachment: { attachmentId: 'kept-image', mediaType: 'image/png', width: 1, height: 1 } }
+  const kept = { type: 'text', text: 'successful content survives' }
+  const args = { action: 'call', calls: [{ name: 'hidden_image' }, { name: 'hidden_read' }] }
+  for (const missing of [undefined, {}, { result: null }, { result: [] },
+    { content: [{ type: 'text', text: 'not canonical' }] }, { isError: true, error: { message: 'not canonical' } }]) {
+    f.tools.execute = async () => ({ results: [{ result: { isError: false, content: [kept, image] } }, missing] })
+    const result = await f.tool.execute(args, { agent: {} })
+    assert.match(result.text, /BATCH PARTIAL FAILURE/)
+    assert.match(result.text, /successful content survives/)
+    assert.deepEqual(result.content.filter(block => block.type === 'image'), [image])
+    assert.ok(result.content.some(block => block.type === 'text' && block.text === kept.text))
+    assert.deepEqual(f.tool.output.render(args, result), result.content)
+    assert.match(result.text, /outcome unknown/i)
+    assert.match(result.text, /inspect[^.\n]*before[^.\n]*retry/i)
+    assert.doesNotMatch(result.text, /retry (?:only (?:those|the (?:failed|error) items)|all (?:failed|error))/i)
+  }
+})
+
+test('batch metadata distinguishes unknown protocol outcomes from known native failures without changing error counts', async () => {
+  const f = fixture()
+  f.tools.execute = async () => ({ results: [
+    { result: { isError: false, content: [{ type: 'text', text: 'kept success' }] } },
+    { result: { isError: true, error: { message: 'native denied' }, content: [{ type: 'text', text: 'native failure' }] } },
+    {},
+  ] })
+  const args = { action: 'call', calls: [{ name: 'hidden_read' }, { name: 'hidden_image' }, { name: 'hidden_context' }] }
+  const result = await f.tool.execute(args, { agent: {} })
+  assert.match(result.text, /kept success/)
+  assert.match(result.text, /native denied/)
+  assert.match(result.text, /outcome unknown/i)
+  assert.deepEqual(result.statuses.map(({ index, name, status }) => ({ index, name, status })), [
+    { index: 0, name: 'hidden_read', status: 'ok' },
+    { index: 1, name: 'hidden_image', status: 'error' },
+    { index: 2, name: 'hidden_context', status: 'error' },
+  ])
+  assert.equal(result.statuses.filter(item => item.status === 'ok').length, 1)
+  assert.equal(result.statuses.filter(item => item.status === 'error').length, 2)
+  assert.notEqual(result.statuses[0].outcome, 'unknown')
+  assert.notEqual(result.statuses[1].outcome, 'unknown')
+  assert.equal(result.statuses[2].outcome, 'unknown')
+  const meta = f.tool.output.presentationMeta(args, result)
+  assert.deepEqual(meta.gatewayCalls, result.statuses)
+  assert.equal(meta.gatewayCalls[2].status, 'error')
+  assert.equal(meta.gatewayCalls[2].outcome, 'unknown')
+  assert.notEqual(meta.gatewayCalls[1].outcome, 'unknown')
+})
+
+test('batch status schema keeps legacy statuses while admitting the unknown outcome discriminator', () => {
+  const statusSchema = fixture().tool.output.schema.properties.statuses.items
+  assert.deepEqual(statusSchema.properties.status.enum, ['ok', 'error'])
+  assert.equal(statusSchema.properties.outcome?.type, 'string')
+  assert.ok(statusSchema.properties.outcome.enum.includes('unknown'))
+  assert.deepEqual(statusSchema.required, ['index', 'name', 'status'])
+})
+
+test('batches with all unknown results still throw outcome-unknown errors', async () => {
+  const f = fixture()
+  for (const envelope of [undefined, {}, { results: [] }, { results: [{}, {}] },
+    { results: [{ result: null }, { result: [] }] }]) {
+    f.tools.execute = async () => envelope
+    await assert.rejects(
+      f.tool.execute({ action: 'call', calls: [{ name: 'hidden_read' }, { name: 'hidden_image' }] }, { agent: {} }),
+      error => {
+        assert.match(error.message, /all 2 call\(s\) failed/i)
+        assert.match(error.message, /hidden_read:.*outcome unknown/i)
+        assert.match(error.message, /hidden_image:.*outcome unknown/i)
+        return true
+      },
+    )
+  }
+})
+
+test('a batch with only native failures and unknown results is not reported as success', async () => {
+  const f = fixture()
+  f.tools.execute = async () => ({ results: [
+    { result: { isError: true, error: { message: 'native denied' } } },
+    {},
+  ] })
+  await assert.rejects(
+    f.tool.execute({ action: 'call', calls: [{ name: 'hidden_read' }, { name: 'hidden_image' }] }, { agent: {} }),
+    error => {
+      assert.match(error.message, /all 2 call\(s\) failed/i)
+      assert.match(error.message, /hidden_read: native denied/)
+      assert.match(error.message, /hidden_image:.*outcome unknown/i)
+      return true
+    },
+  )
+})
+
+test('registry fixtures keep registration identity until a definition is replaced', () => {
+  const f = fixture()
+  const agent = { id: 'a' }
+  const first = f.tools.view(agent).registrations.get('hidden_read')
+  assert.equal(f.tools.view(agent).registrations.get('hidden_read'), first)
+  const replacement = { ...first.definition }
+  f.definitions.set('hidden_read', replacement)
+  const next = f.tools.view(agent).registrations.get('hidden_read')
+  assert.notEqual(next, first)
+  assert.equal(next.definition, replacement)
+  assert.equal(f.tools.view(agent).registrations.get('hidden_read'), next)
+})
+
 test('call delegates through tools.execute with a private tool set', async () => {
   const f = fixture()
   const agent = { id: 'a' }
@@ -224,8 +425,10 @@ test('call delegates through tools.execute with a private tool set', async () =>
   assert.equal(f.executed[0].calls[0].name, 'hidden_read')
   assert.deepEqual(f.executed[0].calls[0].arguments, '{"path":"x"}')
   assert.equal(f.executed[0].agent, agent)
-  assert.deepEqual([...f.executed[0].toolSet.view(agent).keys()], [...f.definitions.keys()])
+  assert.deepEqual([...f.executed[0].toolSet.view(agent).keys()], ['hidden_read'])
+  assert.equal(f.executed[0].toolSet.view({ id: agent.id }).size, 0)
   assert.equal(f.executed[0].toolSet.view({ id: 'other' }).size, 0)
+  assert.equal(f.executed[0].toolSet.view(undefined).size, 0)
 })
 
 test('one incidental phrase match does not hide real name matches', async () => {
@@ -262,8 +465,7 @@ test('describe returns the hidden tool parameter schema on demand', async () => 
   const result = await f.tool.execute({ action: 'describe', name: 'hidden_read' }, { agent: {} })
   assert.match(result.text, /"name": "hidden_read"/)
   assert.match(result.text, /"parameters"/)
-  // The name describe returned is callable as-is; the schema text stays silent
-  // about whether a search has to precede it.
+  // A session-confirmed name and schema are callable without an intervening search.
   const called = await f.tool.execute({ action: 'call', name: 'hidden_read', input: {} }, { agent: {}, signal: new AbortController().signal })
   assert.equal(called.text, 'hidden result')
   assert.equal(f.executed.length, 1)
@@ -302,8 +504,10 @@ test('unmarked and conditional tools are not exposed or callable', async () => {
   const f = fixture()
   const unmarked = { name: 'unmarked', description: 'not marked', parameters: { type: 'object', properties: {} }, output: { schema: { type: 'object' }, render: () => [] }, execute: async () => ({}) }
   const conditional = { name: 'conditional', description: 'has when', parameters: { type: 'object', properties: {} }, output: { schema: { type: 'object' }, render: () => [] }, execute: async () => ({}) }
-  markGatewayEligible(conditional, () => true)
-  f.tools.view = () => registryView(new Map([...f.definitions, ['unmarked', unmarked], ['conditional', conditional]]), new Map([['conditional', () => true]]))
+  const when = () => true
+  markGatewayEligible(conditional, when)
+  const definitions = new Map([...f.definitions, ['unmarked', unmarked], ['conditional', conditional]])
+  f.tools.view = registryView(definitions, new Map([['conditional', when]]))
   assert.doesNotMatch((await f.tool.execute({ action: 'list' }, { agent: {} })).text, /unmarked|conditional/)
   await assert.rejects(f.tool.execute({ action: 'call', name: 'unmarked' }, { agent: {} }), /not gateway-eligible/)
   // A conditional tool is not merely unknown: say why the gateway cannot serve it.
@@ -311,18 +515,24 @@ test('unmarked and conditional tools are not exposed or callable', async () => {
   await assert.rejects(f.tool.execute({ action: 'describe', name: 'conditional' }, { agent: {} }), /conditionally registered/)
   const search = await f.tool.execute({ action: 'search', query: 'conditional' }, { agent: {} })
   assert.match(search.text, /conditionally registered and cannot be called through the gateway/)
+  // Discovery never grants admission to a denied registration.
+  await assert.rejects(f.tool.execute({ action: 'call', name: 'conditional' }, { agent: {} }), /conditionally registered/)
+  await f.tool.execute({ action: 'search', query: 'unmarked' }, { agent: {} })
+  await assert.rejects(f.tool.execute({ action: 'call', name: 'unmarked' }, { agent: {} }), /not gateway-eligible/)
+  assert.equal(f.executed.length, 0)
 })
 
-test('lean skill tools are gateway-reachable despite not being resident', async () => {
+test('lean skill tools are gateway-reachable and known loads need no preceding search', async () => {
   const f = fixture()
+  const result = await f.tool.execute({ action: 'call', name: 'skill_load', input: { name: 'x' } }, { agent: {}, signal: new AbortController().signal })
+  assert.equal(result.text, 'hidden result')
+  assert.equal(f.executed.length, 1)
+  assert.equal(f.executed[0].calls[0].name, 'skill_load')
   const list = await f.tool.execute({ action: 'list' }, { agent: {} })
   assert.match(list.text, /skill_search/)
   assert.match(list.text, /skill_load/)
   const search = await f.tool.execute({ action: 'search', query: 'skill' }, { agent: {} })
   assert.match(search.text, /skill_search|skill_load/)
-  const result = await f.tool.execute({ action: 'call', name: 'skill_load', input: { name: 'x' } }, { agent: {}, signal: new AbortController().signal })
-  assert.equal(result.text, 'hidden result')
-  assert.equal(f.executed.at(-1).calls[0].name, 'skill_load')
 })
 
 test('image content is passed through instead of flattened to text', async () => {
@@ -352,7 +562,7 @@ test('search prefers phrase precision and comma-separated alternatives', async (
     definitions.set(name, definition)
   }
   let tool
-  gateway({ tools: { register(value) { tool = value }, view() { return registryView(definitions) } } })
+  gateway({ tools: { register(value) { tool = value }, view: registryView(definitions) } })
 
   const phrase = await tool.execute({ action: 'search', query: 'terminal list' }, { agent: {} })
   assert.match(phrase.text, /terminal_list/)
@@ -407,7 +617,7 @@ test('list pages through the whole catalog instead of hiding the tail', async ()
     definitions.set(name, definition)
   }
   let tool
-  gateway({ tools: { register(value) { tool = value }, view() { return registryView(definitions) }, async execute() { return { results: [] } } } })
+  gateway({ tools: { register(value) { tool = value }, view: registryView(definitions), async execute() { return { results: [] } } } })
   const seen = new Set()
   let offset = 0
   for (let page = 0; page < 10; page += 1) {
@@ -429,16 +639,15 @@ test('list pages through the whole catalog instead of hiding the tail', async ()
 
 test('a Team tool that is not in this turn catalog is named as team-gated, not merely unknown', async () => {
   const f = fixture()
-  // Not in the gateway catalog and not in the direct (visible) set: exactly the
-  // 2026-10-31 Team Lead session where `list_agents` was absent from the
-  // catalog but the runtime context told the model to use it.
+  f.definitions.set('list_agents', { name: 'list_agents', description: 'List Team members.' })
+  const hidden = { session: { requestHeader: () => ({ tools: [] }) } }
   await assert.rejects(
-    () => f.tool.execute({ action: 'call', name: 'list_agents', input: {} }, { agent: {} }),
-    /"list_agents" is a Team tool, not a gateway tool\. Team tools are listed only when this session is a Team session/,
+    () => f.tool.execute({ action: 'call', name: 'list_agents', input: {} }, { agent: hidden }),
+    /"list_agents" is a Team-only tool and is not exposed in this session\/scope/,
   )
   await assert.rejects(
-    () => f.tool.execute({ action: 'call', name: 'spawn_teammate', input: {} }, { agent: {} }),
-    /is a Team tool, not a gateway tool/,
+    () => f.tool.execute({ action: 'call', name: 'team_task_create', input: {} }, { agent: hidden }),
+    /is a Team-only tool and is not exposed in this session\/scope/,
   )
 })
 
@@ -481,12 +690,12 @@ test('a call missing required schema properties names all of them at once', asyn
   gateway({
     tools: {
       register(value) { registered = value },
-      view() { return registryView(definitions) },
+      view: registryView(definitions),
       async execute(input) { executed.push(input); return { results: [{ result: { content: [{ type: 'text', text: 'ok' }] } }] } },
     },
   })
 
-  // Exactly the session-example shape: `id`/`phase` instead of goal_id/action/revision.
+  // Exactly the session-f3e29bde shape: `id`/`phase` instead of goal_id/action/revision.
   await assert.rejects(
     () => registered.execute({ action: 'call', name: 'update_goal', input: { id: 'goal-1', revision: 1, phase: 'complete' } }, { agent: {} }),
     /invalid arguments for "update_goal": missing required "goal_id", "action"\. Required: goal_id, action, revision\. Call action="describe" with name="update_goal"/,
@@ -508,12 +717,18 @@ test('the gateway keeps serving nested calls (batch programs no longer pass pare
 
 test('action="call" with calls[] runs a validated batch in one step', async () => {
   const f = fixture()
+  const agent = { id: 'batch' }
   const batched = await f.tool.execute({
     action: 'call',
     calls: [{ name: 'hidden_read', input: {} }, { name: 'hidden_image', input: {} }],
-  }, { agent: {} })
+  }, { agent })
   assert.equal(f.executed.length, 1)
+  assert.equal(f.executed[0].maxParallelToolCalls, 1, 'a batch must run one after another, as the schema says')
   assert.deepEqual(f.executed[0].calls.map(call => call.name), ['hidden_read', 'hidden_image'])
+  assert.deepEqual([...f.executed[0].toolSet.view(agent).keys()], ['hidden_read', 'hidden_image'])
+  assert.equal(f.executed[0].toolSet.view({ id: agent.id }).size, 0)
+  assert.equal(f.executed[0].toolSet.view({ id: 'other' }).size, 0)
+  assert.equal(f.executed[0].toolSet.view(undefined).size, 0)
   assert.match(batched.text, /## hidden_read/)
   assert.match(batched.text, /## hidden_image/)
   assert.deepEqual(batched.statuses.map(item => item.status), ['ok', 'ok'])
@@ -544,4 +759,181 @@ test('action="call" with calls[] runs a validated batch in one step', async () =
   const implicit = await f.tool.execute({ calls: [{ name: 'hidden_read', input: {} }] }, { agent: {} })
   assert.match(implicit.text, /## hidden_read/)
   assert.equal(f.executed.length, 1)
+})
+
+test('the input schema shows a generic gateway envelope without promising an unavailable tool', () => {
+  const { action, input } = fixture().tool.parameters.properties
+  const example = input.description.match(/\{.*\}/)?.[0]
+  assert.ok(example, 'input guidance must include a copyable JSON example')
+  const value = JSON.parse(example)
+  assert.deepEqual(Object.keys(value).sort(), ['action', 'input', 'name'])
+  assert.equal(value.action, 'call')
+  assert.equal(value.name, '<exact gateway tool>')
+  assert.deepEqual(value.input, {})
+  assert.doesNotMatch(action.description ?? '', /Unfamiliar tools: search/)
+})
+
+test('a batch rejects even empty top-level name or input instead of dropping it', async () => {
+  const f = fixture()
+  const calls = [{ name: 'hidden_read' }]
+  for (const outer of [{ input: {} }, { name: '' }]) {
+    await assert.rejects(f.tool.execute({ action: 'call', calls, ...outer }, { agent: {} }), /Use either name\+input or calls, not both/)
+    assert.equal(f.executed.length, 0)
+  }
+})
+
+test('a later batch item with a misplaced argument prevents all dispatch', async () => {
+  const f = fixture()
+  await assert.rejects(f.tool.execute({ action: 'call', calls: [
+    { name: 'hidden_read', input: {} },
+    { name: 'hidden_image', tree: 'misplaced' },
+  ] }, { agent: {} }), /calls\[1\].*tree.*inside.*input/i)
+  assert.equal(f.executed.length, 0)
+  assert.equal(f.tool.parameters.properties.calls.items.additionalProperties, false)
+})
+
+test('index-style trailing star matches a literal tool-name prefix, including comma alternatives', async () => {
+  const f = fixture()
+  const add = (name, description = 'Another tool', eligible = true) => {
+    const value = { name, description, parameters: { type: 'object', properties: {} } }
+    if (eligible) markGatewayEligible(value)
+    f.definitions.set(name, value)
+  }
+  add('fixture_hidden_lookalike')
+  add('describes_hidden', 'Search for hidden_* or hidden_ if appropriate.')
+  add('hidden_not_eligible', 'Direct tool', false)
+  const search = async query => (await f.tool.execute({ action: 'search', query }, { agent: {} })).text
+  assert.deepEqual((await search('HIDDEN_*')).split('\n').map(line => line.match(/^- ([^:]+):/)?.[1]), ['hidden_context', 'hidden_image', 'hidden_read'])
+  const mixed = await search('hidden_*, skill_load')
+  assert.match(mixed, /^- skill_load:/)
+  assert.match(mixed, /^- hidden_read:/m)
+  assert.match(await search('hidd*n_*'), /^No gateway-eligible tools match/)
+  assert.equal(f.executed.length, 0)
+})
+
+test('a prefix may explain direct or conditional tools but never lists them as gateway matches', async () => {
+  const f = fixture()
+  const gated = { name: 'gated_mode' }
+  markGatewayEligible(gated)
+  f.definitions.set(gated.name, gated)
+  f.definitions.set('direct_action', { name: 'direct_action' })
+  f.definitions.set('unrelated_direct_action', { name: 'unrelated_direct_action' })
+  f.tools.view = registryView(f.definitions, new Map([[gated.name, () => false]]))
+  const search = async query => (await f.tool.execute({ action: 'search', query }, { agent: {} })).text
+  const direct = await search('direct_*')
+  assert.match(direct, /^No gateway-eligible tools match/)
+  assert.match(direct, /direct_action is already visible/)
+  assert.doesNotMatch(direct, /unrelated_direct_action/)
+  const conditional = await search('gated_*')
+  assert.match(conditional, /^No gateway-eligible tools match/)
+  assert.match(conditional, /"gated_mode" is conditionally registered and cannot be called through the gateway/)
+  assert.equal(f.executed.length, 0)
+})
+
+test('describe errors identify top-level name without moving nested input fields', async () => {
+  const f = fixture()
+  await assert.rejects(
+    f.tool.execute({ action: 'describe', input: { name: 'hidden_read' } }, { agent: {} }),
+    error => {
+      assert.match(error.message, /top-level.*name/i)
+      assert.match(error.message, /\{"action":"describe","name":"<exact-tool-name>"\}/)
+      assert.match(error.message, /input.*only.*call/i)
+      return true
+    },
+  )
+  assert.equal(f.executed.length, 0)
+})
+
+test('call errors identify top-level name and never execute', async () => {
+  const f = fixture()
+  await assert.rejects(
+    f.tool.execute({ action: 'call', input: { name: 'hidden_read' } }, { agent: {} }),
+    error => {
+      assert.match(error.message, /top-level.*name/i)
+      assert.match(error.message, /\{"action":"call","name":"<exact-tool-name>"/)
+      assert.match(error.message, /input.*arguments only/i)
+      return true
+    },
+  )
+  assert.equal(f.executed.length, 0)
+})
+
+test('unknown top-level keys are explained as tool arguments that belong in input', async () => {
+  const f = fixture()
+  await assert.rejects(
+    f.tool.execute({ action: 'call', name: 'hidden_read', tree: 'tree-1', input: {} }, { agent: {} }),
+    error => {
+      assert.match(error.message, /unrecognized argument key\(s\): tree/)
+      assert.match(error.message, /inside `input`/)
+      assert.match(error.message, /\{"action":"call","name":"<tool>","input":\{"tree":/)
+      return true
+    },
+  )
+  assert.equal(f.executed.length, 0)
+})
+
+test('discovery does not promise task tools that may be absent from this scope', () => {
+  const text = fixture().tool.description
+  assert.doesNotMatch(text, /timeline_\*/)
+  assert.doesNotMatch(text, /resident tools[^\n]*todo_write/)
+  assert.doesNotMatch(text, /todo_write/)
+})
+
+test('absent timeline_* tools get a scope-aware hint for exact names and multi-word queries without hiding real tools', async () => {
+  const f = fixture()
+  const rea = { name: 'mcp__rea__check_build_task', description: 'Build task check.' }
+  const ralph = { name: 'ralph', description: 'Run iterative fresh-agent loops for multi-step tasks.' }
+  const worktree = { name: 'enter_worktree', description: 'Create and enter an isolated git worktree.' }
+  for (const t of [rea, ralph, worktree]) { f.definitions.set(t.name, t); markGatewayEligible(t) }
+  for (const action of ['describe', 'call']) {
+    const err = await f.tool.execute({ action, name: 'timeline_tasks', ...(action === 'call' ? { input: {} } : {}) }, { agent: {} }).then(() => null, e => e)
+    assert.ok(err)
+    assert.match(err.message, /No task-tracking tool is exposed in this session\/scope/)
+    assert.doesNotMatch(err.message, /mcp__rea__check_build_task/)
+  }
+  for (const query of ['timeline_tasks', 'timeline tasks', 'timeline tree', 'timeline read', 'timeline_*']) {
+    const search = await f.tool.execute({ action: 'search', query }, { agent: {} })
+    assert.match(search.text, /No task-tracking tool is exposed in this session\/scope/, `query "${query}" should return task scope hint`)
+    assert.doesNotMatch(search.text, /ralph|enter_worktree|Try list/)
+  }
+  // Non-timeline queries still find real tools
+  assert.match((await f.tool.execute({ action: 'search', query: 'tasks' }, { agent: {} })).text, /ralph/)
+  assert.match((await f.tool.execute({ action: 'search', query: 'worktree' }, { agent: {} })).text, /enter_worktree/)
+})
+
+test('passing a raw string input returns single/batch-accurate wrapping or JSON syntax hints', async () => {
+  const f = fixture()
+  const patchTool = {
+    name: 'apply_patch',
+    description: 'Patch files.',
+    parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'] },
+    output: { schema: { type: 'object' }, render: () => [] },
+    execute: async () => ({}),
+  }
+  f.definitions.set(patchTool.name, patchTool)
+  markGatewayEligible(patchTool)
+  const singleErr = await f.tool.execute(
+    { action: 'call', name: 'apply_patch', input: '*** Begin Patch\n*** End Patch' },
+    { agent: {}, signal: new AbortController().signal },
+  ).then(() => null, e => e)
+  assert.ok(singleErr)
+  assert.match(singleErr.message, /Wrap the string under "input"/)
+  assert.match(singleErr.message, /"action":"call","name":"apply_patch"/)
+  const batchErr = await f.tool.execute(
+    { action: 'call', calls: [{ name: 'apply_patch', input: '*** Begin Patch\n*** End Patch' }] },
+    { agent: {}, signal: new AbortController().signal },
+  ).then(() => null, e => e)
+  assert.ok(batchErr)
+  assert.match(batchErr.message, /calls\[0\]: input must be a JSON object, not a string\. Wrap the string under "input"/)
+  assert.doesNotMatch(batchErr.message, /"action":"call"/, 'batch item sample must not include action')
+  assert.match(batchErr.message, /\{"name":"apply_patch","input":\{"input":"<string>"\}\}/)
+  // Malformed JSON object string gets a JSON syntax hint instead of wrapping under a string key
+  const badJsonErr = await f.tool.execute(
+    { action: 'call', name: 'apply_patch', input: '{"input":"x",}' },
+    { agent: {}, signal: new AbortController().signal },
+  ).then(() => null, e => e)
+  assert.ok(badJsonErr)
+  assert.match(badJsonErr.message, /valid JSON object/)
+  assert.doesNotMatch(badJsonErr.message, /Wrap the string/)
+  assert.equal(f.executed.length, 0)
 })

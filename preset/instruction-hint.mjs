@@ -214,7 +214,7 @@ export function apply(ctx, config = {}) {
       // "must", no "first", no "follow") so it does not disturb the anchored
       // trajectory. It only appears after promotion, so the bootstrap anchor
       // is untouched.
-      const toolHint = 'For tasks needing non-bash capabilities (web, GUI, GitHub, subagents, memory, skills, background jobs), the dev_tool_search tool can search and unlock the relevant tools; using it before falling back to bash is recommended.'
+      const toolHint = 'For tasks needing non-bash capabilities (web, GUI, GitHub, subagents, memory, skills, background jobs), use tool_gateway action="search" to find the capability and action="call" to invoke it; use it before falling back to bash when appropriate.'
 
       // EXPERIMENT 1.5 (2026-08-16): suggestive wording — a soft
       // "recommended" nudge instead of the neutral "consult only when you

@@ -155,3 +155,10 @@ test('paths outside the workspace and unknown workspaces are not judged', () => 
   assert.equal(writeGuardReason(undefined, WS), undefined)
   assert.equal(writeGuardReason('', WS), undefined)
 })
+
+test('SLEEP_REASON points at event-driven background jobs and bounded job_output', () => {
+  assert.match(SLEEP_REASON, /run_in_background: true/)
+  assert.match(SLEEP_REASON, /自动推送输出并唤醒你/)
+  assert.match(SLEEP_REASON, /经 `tool_gateway` 调 `job_output`/)
+  assert.match(SLEEP_REASON, /timeout_ms <= 15000/)
+})

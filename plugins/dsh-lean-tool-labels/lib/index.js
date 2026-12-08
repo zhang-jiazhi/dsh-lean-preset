@@ -6,16 +6,15 @@
  * their rows read as a short summary rather than the generic row's argument
  * JSON. This host half owns no services; it exists because the client module
  * graph is composed from mounted host plugins declaring `dsh.client`.
+ *
+ * @module dsh-lean-tool-labels
  */
-
 /** Stable cordis plugin name. */
-export const name = 'lean-tool-labels'
-
+export const name = 'lean-tool-labels';
 /** No host services required. */
-export const inject = []
-
+export const inject = [];
 /**
  * No host-side work: rendering lives entirely in the client face.
- * @param {import('@deepseek-ai/cordis').Context} _ctx - host root context (unused).
+ * @param _ctx - host root context (unused).
  */
-export function apply(_ctx) {}
+export function apply(_ctx) { }

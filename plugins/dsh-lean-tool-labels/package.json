@@ -11,7 +11,11 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "test": "node test/client-smoke.mjs"
+    "test": "node test/client-smoke.mjs",
+    "typecheck": "node scripts/tsc-compat.mjs -p tsconfig.json",
+    "build:host": "node scripts/tsc-compat.mjs -p tsconfig.build.json",
+    "build:client": "tsdown",
+    "build": "npm run build:host && npm run build:client"
   },
   "dsh": {
     "bundle": {
@@ -26,5 +30,14 @@
       "platform": "web"
     }
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@types/node": "^22.20.7",
+    "@types/react": "^18.3.32",
+    "tsdown": "^0.22.14",
+    "tsrs": "7.1.0-beta.tsrs5",
+    "typescript": "6.0.3",
+    "typescript7": "npm:typescript@7.1.0-beta"
+  }
 }

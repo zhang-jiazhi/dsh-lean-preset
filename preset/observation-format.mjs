@@ -42,7 +42,7 @@ export function nextStepFor(name, text, isError) {
   if (isError) {
     const blob = String(text)
     if (/not a tty|stdin is not a tty|requires? (?:an? )?(?:interactive )?tty|interactive terminal/i.test(blob)) {
-      return '需要交互终端，改用 terminal_*（tool_gateway 解锁）'
+      return '需要交互终端，改用 terminal_*（经 tool_gateway 按需发现并调用）'
     }
     if (/file has not been read|file changed since it was read/i.test(blob)) return '先 read 目标文件再改'
     if (/old_string was not found/i.test(blob)) return '重新 read 该区域，逐字复制 old_string'

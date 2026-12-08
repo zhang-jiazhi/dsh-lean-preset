@@ -8,7 +8,18 @@ function fixture() {
   let calls = 0
   const engine = {
     retries: 1, noOp: false, fail: false, tiny: false,
+    // Host semantics: pressure goes through compactPressure; overflow builds a
+    // range directly. The guard wraps compactPressure, so both triggers still
+    // reach a region call here.
     async compactIfNeeded(agent, trigger, signal) {
+      assert.equal(this, engine)
+      if (trigger === 'pressure') return this.compactPressure(agent, agent.session.requestHeader?.() ?? {}, signal, false)
+      if (this.noOp) return null
+      let result
+      for (let n = 0; n < this.retries; n++) result = await this.compactRegion(0, 1, agent, signal)
+      return result
+    },
+    async compactPressure(agent, header, signal, requireBelowThreshold) {
       assert.equal(this, engine)
       if (this.noOp) return null
       let result
@@ -183,8 +194,16 @@ test('boundary checks propagate swallowed engine errors in either hook order', a
   }
 })
 
+test('a model-switch pressure check is covered by the same breaker', async () => {
+  const f = fixture(), a = f.agent()
+  const proposed = { config: { provider: 'switch-target', model: 'large-window' } }
+  for (let n = 0; n < 3; n++) await f.engine.compactPressure(a, proposed, f.signal, true)
+  await assert.rejects(f.engine.compactPressure(a, proposed, f.signal, true), RapidRefillError)
+  assert.equal(f.calls(), 3)
+})
+
 test('plugin teardown restores all original service methods', () => {
   const f = fixture()
   for (const dispose of f.disposers.reverse()) dispose()
-  for (const method of ['compactIfNeeded', 'compactRegion', 'compactNow']) assert.equal(f.engine[method], f.original[method])
+  for (const method of ['compactIfNeeded', 'compactPressure', 'compactRegion', 'compactNow']) assert.equal(f.engine[method], f.original[method])
 })

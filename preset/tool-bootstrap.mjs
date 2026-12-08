@@ -9,10 +9,10 @@
  *     经 tool_gateway 调用的工具（核心常驻，动态工具在私有目录）。
  *  2. includeSubagents 可配置：默认 true（子代理也走锚定）；本预设
  *     显式保持 true，确保每个子代理从 bootstrap 工具对独立开始，
- *     不继承父会话的阶段或已解锁工具。
+ *     不继承父会话的阶段或 Team 意图。
  *  3. persona/contexts 全程 Minimal：无论是否晋升，system prompt 都
  *     只有 bootstrapPersona 单句；runtime contexts 只保留 allowlist 中的
- *     非空策略事实，plan-mode 激活时保留非空的 plan:policy 段。
+ *     非空策略事实，保留原生 plan:policy / plan:status 及其撤回。
  *  4. bootstrapPersona 可配置：默认官方 Minimal 句。
  *  5. 暴露机制只保留 resolve（2026-10-31）：删除 0.2.1 的 gate 回退路径
  *     （step-time `when` 隐藏 + `restrict({deny})` 掩码 + lift 重试）。
@@ -36,10 +36,11 @@
  */
 
 import { createEpochPromotion, ownSessionEvents } from './compaction-epoch.mjs?release=20260924-failed-compaction'
-import { resolveToolNames, schemaSizer } from './tool-name-resolver.mjs?release=20261024-unlockbudget'
 import { catalogFor, forgetCatalog, rememberCatalog } from './catalog-cache.mjs?release=20261028-022-exposure'
 import { markGatewayEligible, unmarkGatewayEligible } from './gateway-policy.mjs?release=20261106-fixes'
-import { sleepGuardReason, writeGuardReason } from './write-guard.mjs?release=20261101-writeguard2'
+import { sleepGuardReason, writeGuardReason } from './write-guard.mjs?release=20261203-async-jobs-v2'
+import { isReadOnlyBashArgs } from './bash-readonly-check.mjs?release=20261208-parallel'
+import { prepareToolRegistry, installLeanToolRoot, toolRegistryView, toolRegistrySchemas } from './tool-registry-compat.mjs'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'anchored-tool-bootstrap'
@@ -72,7 +73,8 @@ export const inject = []
  * wrapper records which generation installed it (`installMethod` below) so a
  * newer generation atomically restores the original method and installs its own
  * wrapper. Wrapper and table are always from the same generation, while the
- * table contents (plain Sets) stay readable across generations.
+ * table contents stay readable across generations. Each new state retains its
+ * owner's admission check so later wrappers can validate retained standing scopes.
  */
 const RESOLVE_REGISTRY_KEY = Symbol.for('@local/dsh-agent-preset-lean/resolve-registry')
 const resolveRegistry = (() => {
@@ -89,7 +91,7 @@ const resolveAgentByTools = resolveRegistry.agentByTools
 /** This module instance's generation; bumped for every `?release=` import. */
 const GENERATION = ++resolveRegistry.generation
 /** Release tag imported by the matching entry file (also logged at mount). */
-const RELEASE = '20261110-catalog'
+const RELEASE = '20261208-parallel'
 
 /** Durable session event types that count as a promotion signal per mode. */
 const PROMOTE_EVENTS = {
@@ -104,6 +106,9 @@ const ALLOWED_KEYS = new Set([
   'promoteOn',
   'bootstrapMaxTokens',
   'suppressedContextSources',
+  'alwaysSuppressContextSources',
+  'startPromoted',
+  'executionDiscipline',
   'compactionTools',
   'residentTools',
   'subagentCompactionTools',
@@ -233,14 +238,6 @@ function optionalPositiveInt(value, field) {
 }
 
 /**
- * The plan-mode carve-out: keep the `plan:policy` section ONLY when
- * dsh-plan-mode actually rendered text into it (user actively entered plan
- * mode). While inactive the section's text is the empty string, so this
- * returns [] and the assembled system prompt is byte-identical to the
- * pre-carve-out Minimal condition — the anchor is not perturbed unless the
- * user explicitly opts into plan mode.
- */
-/**
  * Keep only the allowlisted runtime contexts that actually rendered text.
  * The harness already drops empty contributions when rendering, so filtering
  * on non-empty text here only makes the kept list honest in diagnostics —
@@ -258,14 +255,16 @@ const keptContextsOf = (assembled, allowed) =>
           context.text.trim().length > 0,
       )
 
-const planPolicySections = (assembled) =>
+// alpha.3 separates instructions from current state. Empty sections must also
+// pass through so incremental hosts can retract previously rendered text.
+const PLAN_SECTION_NAMES = new Set(['plan:policy', 'plan:status'])
+const planSections = (assembled) =>
   (Array.isArray(assembled?.sections) ? assembled.sections : []).filter(
     (section) =>
       section !== null &&
       typeof section === 'object' &&
-      section.name === 'plan:policy' &&
-      typeof section.text === 'string' &&
-      section.text.trim().length > 0,
+      PLAN_SECTION_NAMES.has(section.name) &&
+      typeof section.text === 'string',
   )
 
 /**
@@ -285,17 +284,79 @@ const planPolicySections = (assembled) =>
  * of that phase. Only the promoted catalog (where edit/write live) carries
  * the allowlisted sections.
  */
-const keptSectionsOf = (assembled, allowed, promoted) =>
+const keptSectionsOf = (assembled, allowed, promoted, hasMultiEdit = false) =>
   !promoted || allowed.size === 0
     ? []
     : (Array.isArray(assembled?.sections) ? assembled.sections : []).filter(
         (section) =>
           section !== null &&
           typeof section === 'object' &&
+          !PLAN_SECTION_NAMES.has(section.name) &&
           allowed.has(section.name) &&
           typeof section.text === 'string' &&
           section.text.trim().length > 0,
-      )
+      ).map((section) => (
+        hasMultiEdit && section.name === 'tool:apply_patch'
+          ? {
+              ...section,
+              text: section.text.replace(
+                /for changes across files or separated regions/i,
+                'for changes across multiple files (prefer `multi_edit` for separated regions in one file)',
+              ),
+            }
+          : section
+      ))
+
+// alpha.1 system/message admission requires every section to carry a finite
+// order and treats an omitted name as "leave the earlier text in place".
+// 0/600 match the host's DEPLOYMENT_PERSONA_PREFIX / TEAM_POLICY orders.
+const PERSONA_SECTION_ORDER = 0
+const DISCIPLINE_SECTION_ORDER = 100
+const TEAM_SECTION_ORDER = 600
+
+/** Names and orders this filter emitted for each Session on its last assembly. */
+const emittedSectionOrders = new WeakMap()
+
+/**
+ * Compose the Minimal-shaped section list and retract names this Session saw
+ * before but no longer receives. The retraction is one empty-text section;
+ * alpha.1 admission turns it into a withdrawal notice, while 0.2.2 simply
+ * renders it as empty.
+ */
+/** Injected sections whose disappearance must be signalled to incremental hosts. */
+const TRACKED_SECTION_NAMES = new Set(['deployment:persona-prefix', 'lean:execution-discipline', 'lean:team-route', 'team:policy', ...PLAN_SECTION_NAMES])
+
+const teamPolicySections = (assembled, enabled) => {
+  if (!enabled || !Array.isArray(assembled?.sections)) return []
+  return assembled.sections.filter((section) => section?.name === 'team:policy')
+    .map(section => typeof section.text !== 'string' || section.text.trim() === '' ? section : ({
+      ...section,
+      text: `${section.text}\n\n队友优先只领一项进行中的共享任务。若 todo_write 可用，用它维护该任务的待办，内容仅限团队可见的任务信息。主代理用 team_task_list 看进度概览、用 team_task_get 看待办明细。只有阶段成果可供他人开工、出现阻塞或需要拍板时，才用 send_message 汇报「进展｜证据｜下一步或需协助」；不发心跳，最终交付更新看板并依赖宿主结算回执，不重复发消息。`,
+    }))
+}
+
+const leanSections = (assembled, session, persona, keptSectionNames, promoted, teamSection, allowTeamPolicy = false, disciplineText = '', hasMultiEdit = false) => {
+  const sections = [
+    { name: 'deployment:persona-prefix', order: PERSONA_SECTION_ORDER, interpolate: false, text: persona },
+    ...(disciplineText ? [{ name: 'lean:execution-discipline', order: DISCIPLINE_SECTION_ORDER, interpolate: false, text: disciplineText }] : []),
+    ...planSections(assembled),
+    ...teamPolicySections(assembled, allowTeamPolicy),
+    ...keptSectionsOf(assembled, keptSectionNames, promoted, hasMultiEdit),
+    ...teamSection,
+  ]
+  if (session === null || typeof session !== 'object') return sections
+  const previous = emittedSectionOrders.get(session)
+  if (previous !== undefined) {
+    const tracked = sections.filter((section) => TRACKED_SECTION_NAMES.has(section.name))
+    const present = new Set(tracked.map((section) => section.name))
+    for (const [name, order] of previous) {
+      if (!present.has(name)) sections.push({ name, order, text: '' })
+    }
+  }
+  const tracked = sections.filter((section) => TRACKED_SECTION_NAMES.has(section.name))
+  emittedSectionOrders.set(session, new Map(tracked.map((section) => [section.name, section.order])))
+  return sections
+}
 
 /** Register the per-session bootstrap filters. */
 export function apply(ctx, config) {  const source = config === undefined ? {} : config
@@ -325,6 +386,13 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   const promoteEvents = parsePromoteOn(source.promoteOn)
   const bootstrapMaxTokens = optionalPositiveInt(source.bootstrapMaxTokens, 'bootstrapMaxTokens')
   const suppressedSources = sourceList(source.suppressedContextSources, 'suppressedContextSources', DEFAULT_SUPPRESSED_SOURCES)
+  // 2026-12-08：开启后在所有阶段（含晋升后与压缩后）持续拦截已被 LEAN 接管的 host 上下文源，
+  // 避免 host 层 agent-instructions / skill-catalog 在第 2 步泄漏造成双份重复注入。
+  const alwaysSuppressContextSources = source.alwaysSuppressContextSources === true
+  // 2026-12-08：开启后主会话也从第 1 步直接处于 resident 晋升态，保持全会话单一 request/header，
+  // 消除 S01->S02 目录/系统段切换导致的整段前缀缓存失效（实测 S02 91-97% 冷重读）。
+  const startPromoted = source.startPromoted === true
+  const executionDiscipline = typeof source.executionDiscipline === 'string' ? source.executionDiscipline.trim() : ''
   // Core work set exposed after a compaction, before re-promotion. Empty
   // means "no compaction recovery catalog": the session stays on the
   // bootstrap pair until a new promotion signal.
@@ -367,7 +435,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   const guardSleep = source.guardSleep !== false
   // Creating a *new* workspace file cannot invalidate read evidence, so bash may
   // create it (2026-11-01: strict new-file blocking measured 20.1% of bash calls
-  // in session-example, mostly one-off probe scripts). Set true to block those.
+  // in session-f3e29bde, mostly one-off probe scripts). Set true to block those.
   const guardNewFileWrites = source.guardNewFileWrites === true
   // Middle state: `sed -i` / `cat >` / `tee` on existing files are allowed; only
   // scripted interpreter writes are blocked. `guardShellWrites: true` restores
@@ -406,6 +474,29 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   }
 
   const exposureCatalogByAgent = new WeakMap()
+  // AgentsService's roster is process-wide; tools/change is deliberately global
+  // too. Only scoped Agent/session dispatches establish this instance's owners.
+  // Retain Cordis's receiver filter rather than a preset string: it follows
+  // standing-scope rebinds and admits custom presets and inherited children.
+  const CONTEXT_FILTER_KEY = Symbol.for('cordis.filter')
+  const managedAgents = new WeakMap()
+  let active = true
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => { active = false }, `${name}: exposure owners`)
+  const observeAgent = (agent, receiver) => {
+    if (agent === undefined || agent === null) return false
+    const filter = receiver?.[CONTEXT_FILTER_KEY]
+    if (typeof filter === 'function' && (!active || !filter.call(receiver, ctx))) return false
+    if (managedAgents.get(agent)?.() === true) return true
+    const admitted = typeof filter === 'function'
+      ? () => active && filter.call(receiver, ctx)
+      // Unscoped legacy/unit dispatches have no carrier. Do not infer ownership
+      // of a standard Agent merely because it appears in the global roster.
+      : () => active && (agent.session?.header?.agentPreset === undefined || agent.session.header.agentPreset === 'lean')
+    if (!admitted()) return false
+    managedAgents.set(agent, admitted)
+    return true
+  }
+  const managesAgent = agent => managedAgents.get(agent)?.() === true
   let catalogRevision = 0
   const sameRegistrations = (left, right) => {
     if (!(left instanceof Map) || !(right instanceof Map) || left.size !== right.size) return false
@@ -413,11 +504,17 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     return true
   }
   const promotion = createEpochPromotion(promoteEvents, { includeSubagents })
-  ctx.on('session/event', (session, event) => {
+  const isPromoted = (agent) => startPromoted || promotion.status(agent).promoted
+  ctx.on('agent/created', function ({ agent }) {
+    if (observeAgent(agent, this)) syncExposure(agent.session)
+  })
+  ctx.on('session/event', function (session, event) {
+    const agent = typeof ctx.get === 'function' ? ctx.get('agents')?.get?.(session.id) : undefined
+    if (agent !== undefined && agent !== null
+      && (agent.session !== session || !observeAgent(agent, this))) return
     promotion.observe(session, event)
-    observeUnlock(session, event)
     observeUserPrompt(session, event)
-    // Phase/unlock changes still reconcile keep, but only registry changes
+    // Phase/Team-arming changes still reconcile keep, but only registry changes
     // invalidate the deep-cloned schema snapshot.
     const type = event?.type
     // The mask must be in place BEFORE the loop resolves the step's tool set.
@@ -428,30 +525,28 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     // `turn/end` covers the next turn's starting point.
     if (type === 'agent/inbox/spliced' || type === 'turn/end') syncExposure(session)
     else if (type === 'turn/start' || type === 'compaction/end') syncExposure(session)
-    else if (type === 'step/end') syncExposure(session)
+    else if (type === 'step/end' || type === 'team/mode') syncExposure(session)
   })
 
   /**
-   * Release both memos when a session leaves the store (2026-09-04).
+   * Release session-scoped memos when a session leaves the store (2026-09-04).
    *
-   * Both caches were append-only for the process lifetime. A desktop host runs
+   * These caches were append-only for the process lifetime. A desktop host runs
    * for days and every delegation creates a session: one `ralph` invocation at
-   * maxRounds 64 leaves 64 dead entries behind, each holding a Set of tool
-   * names plus its session id. Not a fast leak, but unbounded, and nothing
-   * else ever removed an entry.
+   * maxRounds 64 leaves 64 dead session entries behind. Not a fast leak, but
+   * unbounded, and nothing else ever removed an entry.
    *
-   * Both memos derive from the durable log, so dropping them costs at most one
+   * The phase and Team memos derive from the durable log, so dropping them costs at most one
    * cold re-scan in the (impossible-by-contract) case of a disposed id coming
    * back. `session/disposed` fires once per announced session, including
    * publication rollback.
    *
-   * Unlock state is session-local. Disposing a parent therefore cannot alter a
+   * Team arming is session-local. Disposing a parent therefore cannot alter a
    * live child's tool catalog, and disposing a child cannot affect its parent.
    */
   ctx.on('session/disposed', (session) => {
     if (session === undefined || session === null) return
     promotion.forget(session.id)
-    unlockedBySession.delete(session.id)
     teamStateBySession.delete(session.id)
     const disposedAgent = typeof ctx.get === 'function' ? ctx.get('agents')?.get?.(session.id) : undefined
     if (disposedAgent !== undefined && disposedAgent !== null) {
@@ -474,56 +569,6 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     }
   }
 
-  /**
-   * Tool names the model explicitly unlocked via `dev_tool_search` for one
-   * session. Derived from durable `tool/call` events so resume/reload keeps
-   * them. The event's `arguments` is the raw JSON string the model produced;
-   * we parse it defensively and read the `toolNames` array.
-   *
-   * Memoized per session id (2026-09-03): the naive version re-scanned the
-   * whole durable log on EVERY system-prompt assemble — O(events) per request
-   * with a JSON.parse per unlock call, quadratic over a long session. The
-   * cache mirrors compaction-epoch.mjs's state discipline: cold scan once,
-   * then incremental updates from `session/event` (observeUnlock above).
-   */
-  const EMPTY_SET = new Set()
-  /** sessionId -> Set<toolName> */
-  const unlockedBySession = new Map()
-
-  const absorbUnlock = (unlocked, event) => {
-    if (event.type !== 'tool/call') return
-    if (event.data?.name !== 'dev_tool_search') return
-    let args
-    try {
-      args = JSON.parse(event.data.arguments)
-    } catch {
-      return
-    }
-    if (args === null || typeof args !== 'object' || Array.isArray(args)) return
-    const names = args.toolNames
-    if (Array.isArray(names)) for (const name of names) if (typeof name === 'string' && name.length > 0) unlocked.add(name)
-  }
-
-  const scanUnlocked = (session) => {
-    const unlocked = new Set()
-    // Own events only: a fork seed copies the parent's log; only unlocks the
-    // child itself recorded may extend its catalog beyond the resident set.
-    for (const event of ownSessionEvents(session)) absorbUnlock(unlocked, event)
-    unlockedBySession.set(session.id, unlocked)
-    return unlocked
-  }
-
-  /** Incremental feed: fold one durable event into the cached unlock set. */
-  function observeUnlock(session, event) {
-    const cached = unlockedBySession.get(session.id)
-    if (cached !== undefined) absorbUnlock(cached, event)
-  }
-
-  const unlockedFor = (session) => {
-    if (session === undefined || session === null) return EMPTY_SET
-    return unlockedBySession.get(session.id) ?? scanUnlocked(session)
-  }
-
   // LEAN's catalog is the configured set + tool_gateway; every other
   // registration is filtered out of `tools.resolve()` for this Agent (see the
   // resolve filter below), and the gateway's private catalog remains the only
@@ -541,11 +586,10 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
    * subagent" could not be obeyed on the first call — the model saw only the
    * resident `subagent`, used it, and reached the correct tool only after the
    * user repeated the instruction. Discovery-by-search is fine for unknown
-   * needs and wrong for an explicit one, so an explicit request pre-unlocks the
-   * whole set before the turn's FIRST request, with no extra round.
+   * needs and wrong for an explicit one, so an explicit request includes the
+   * whole set in the turn's FIRST request, with no extra round.
    */
   const TEAM_TOOL_NAMES = Object.freeze([
-    'spawn_teammate',
     'team_task_create',
     'team_task_list',
     'team_task_get',
@@ -555,16 +599,22 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     'list_agents',
     'interrupt_agent',
   ])
-  /** Team tools a delegation child may use without arming its own Team mode. */
-  const TEAM_SUBAGENT_TOOL_NAMES = Object.freeze(['send_message'])
-  /** Explicit Team intent only: naming the Team or one of its tools. */
+  /** Team tools a spawned teammate child may use when its parent is in Team mode (Lead owns task creation & interrupts). */
+  const TEAM_SUBAGENT_TOOL_NAMES = Object.freeze([
+    'send_message',
+    'team_task_list',
+    'team_task_get',
+    'team_task_update',
+    'list_agents',
+  ])
+  /** Explicit Team intent (including explicit `/boost` workflow gesture). */
   const TEAM_INTENT_PATTERN =
-    /(agent[\s_-]*team|teammate|spawn_teammate|team_task|智能体团队|代理团队|团队子代理|子代理团队|团队协作|专家团)/i
+    /(agent[\s_-]*team|teammate|spawn_teammate|team_task|智能体团队|代理团队|团队子代理|子代理团队|团队协作|专家团|(?<![^\s])\/boost(?=\s|$))/i
   /**
    * The Agent Team plugin's own lead declaration, injected as a
    * `runtime-context` snapshot at session start (2026-10-31).
    *
-   * Measured in session-example (216 steps): the runtime snapshot told the
+   * Measured in session-f3e29bde (216 steps): the runtime snapshot told the
    * model "You are the Team Lead named lead … use list_agents/send_message",
    * but the catalog had no Team tools because the first user message was just
    * two file paths. The model then spent a round calling `tool_gateway` with
@@ -579,11 +629,22 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
    * "本轮": the stance is sticky (see teamStateBySession), so the request may
    * have been several turns ago.
    */
-  const TEAM_ROUTE_NOTE =
-    '本会话已启用 Agent Team 子代理：组队与协作直接使用已给出的团队工具（spawn_teammate 及 team_task_* / wait_agent / send_message），不要改用普通 subagent。'
+  const teamRouteSection = (session, teamTools) => {
+    if (!userAskedForTeam(session) || teamTools.length === 0) return []
+    const availability = teamTools.some(tool => tool.startsWith('team_task_'))
+      ? ''
+      : ' 当前作用域只提供协作控制，请用已有成员推进。'
+    const capacity = teamTools.includes('list_agents')
+      ? ' 并发容量以 list_agents 返回的 running/limit 为准。'
+      : ''
+    return [{
+      name: 'lean:team-route', order: TEAM_SECTION_ORDER, interpolate: false,
+      text: `本会话已启用 Agent Team 协作。直接使用当前提供的团队工具（${teamTools.join(' / ')}），遵循用户指定的委派方式。${availability}${capacity}`,
+    }]
+  }
 
   /**
-   * Per-session Team state, memoized like the unlock set.
+   * Per-session Team state, memoized from durable user messages.
    *
    * The three inputs are deliberately separate:
    *  - `identity`: the Team plugin's own runtime snapshot declares this session
@@ -605,7 +666,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
    * `inbox.claim()` → `systemPrompt.assemble()` → `session.append('user/message')`:
    * at assembly time the current instruction is in neither the inbox nor the log.
    *
-   * Own events only, same reason as scanUnlocked: a fork seed copies the parent
+   * Own events only, same reason as scanTeamState: a fork seed copies the parent
    * log, and the parent's instruction must not arm the child.
    */
   const teamStateBySession = new Map()
@@ -667,6 +728,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   const teamStanceOf = (text) => {
     let stance = 0
     let sawMention = false
+    let lastMatchEnd = 0
     for (const match of text.matchAll(TEAM_INTENT_GLOBAL)) {
       sawMention = true
       let clauseStart = 0
@@ -677,13 +739,19 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
         }
       }
       const suffixStart = match.index + match[0].length
+      lastMatchEnd = suffixStart
       const clauseEnd = clauseEndAfter(text, suffixStart)
       const negated = TEAM_NEGATION_PATTERN.test(text.slice(clauseStart, match.index))
         || TEAM_POST_NEGATION_PATTERN.test(text.slice(suffixStart, clauseEnd))
         || TEAM_NEXT_CLAUSE_NEGATION_PATTERN.test(nextClauseAfter(text, clauseEnd) ?? '')
       stance = negated ? -1 : 1
     }
-    if (sawMention) return stance
+    if (sawMention) {
+      if (stance > 0 && /(?:不要|不用|不需要|无需|不必|别(?=[用开启调走使])|勿|禁止|避免|不准|不许|停止|关闭|停用|禁用|\bnot\b|\bdon['’]?t\b|\bdo\s+not\b|\bnever\b|\bwithout\b)\s*(?:再)?\s*(?:使用|用|开|开启|启用|调用|启动|走)?\s*(?:teammate|团队|\bteam\b|agent[\s_-]*team)/i.test(text.slice(lastMatchEnd))) {
+        return -1
+      }
+      return stance
+    }
     for (const _match of text.matchAll(DELEGATION_PROHIBITION_PATTERN)) return -1
     return 0
   }
@@ -700,19 +768,27 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     }
   }
 
+  const applyTeamEvent = (state, event) => {
+    if (event?.type === 'team/mode' && typeof event.data?.enabled === 'boolean') {
+      state.identity = event.data.enabled
+      return
+    }
+    applyTeamSignal(state, userTextsOfEvent(event), runtimeTextsOfEvent(event))
+  }
+
   const scanTeamState = (session) => {
     const state = emptyTeamState()
     for (const event of ownSessionEvents(session)) {
-      applyTeamSignal(state, userTextsOfEvent(event), runtimeTextsOfEvent(event))
+      applyTeamEvent(state, event)
     }
     teamStateBySession.set(session.id, state)
     return state
   }
 
-  /** Incremental feed: fold this event's user/runtime text into the cached state. */
+  /** Incremental feed: fold this event's user/runtime text or team/mode toggle into the cached state. */
   function observeUserPrompt(session, event) {
     const state = teamStateBySession.get(session.id) ?? scanTeamState(session)
-    applyTeamSignal(state, userTextsOfEvent(event), runtimeTextsOfEvent(event))
+    applyTeamEvent(state, event)
   }
 
   const teamState = (session) => {
@@ -811,8 +887,31 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     return parent?.session !== undefined && teamArmed(parent.session)
   }
 
+  /**
+   * 20261129-opt7: in 0.2.3, `dsh-tool-subagent-control` injects `subagent:delegation`
+   * telling EVERY continuable subagent child to report back via `send_message({ agent: "lead", ... })`
+   * even outside Agent Team mode. Expose `send_message` directly to continuable subagents
+   * whenever `subagentResidentTools` includes it, while keeping Team management tools
+   * (`team_task_*`, `wait_agent`, `list_agents`, `interrupt_agent`) gated behind Team mode.
+   */
+  const isContinuableSubagent = (session) => {
+    if (session === undefined || session === null) return false
+    const depth = session.header?.delegationDepth ?? 0
+    if (session.header?.origin !== 'subagent' && depth <= 0) return false
+    return ownSessionEvents(session).some((event) =>
+      event.type === 'subagent/descriptor'
+      && (
+        event.data?.mode === 'continuable'
+        || (event.data?.mode === undefined && (event.data?.provider === 'spawn' || event.data?.provider === 'fork'))
+      ),
+    )
+  }
+
   const teamToolAllowed = (session, toolName) => {
     if (teamArmed(session)) return true
+    if (toolName === 'send_message' && subagentResidentTools.includes('send_message') && isContinuableSubagent(session)) {
+      return true
+    }
     return TEAM_SUBAGENT_TOOL_NAMES.includes(toolName) && isSpawnedTeamChild(session)
   }
 
@@ -835,22 +934,6 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   const teamToolsFor = (catalog, session) => {
     const available = new Set(catalogNamesOf(catalog))
     return TEAM_TOOL_NAMES.filter((toolName) => available.has(toolName) && teamToolAllowed(session, toolName))
-  }
-
-  /**
-   * Expand raw unlock names against the catalog. Supports exact names,
-   * trailing-wildcard names (`mcp__github__*`, `dev_*`), and bare MCP server
-   * names (`mcp__github`) so the model can unlock a whole group in one
-   * `dev_tool_search` call instead of listing every exact tool.
-   *
-   * 20261024-unlockbudget: assembly replays the RAW tool/call arguments, so the
-   * per-call unlock budget has to be applied HERE as well — a cap enforced only
-   * in discovery would hide a 207-tool family from the report while still
-   * exposing all of it. Both sides size tools through the same schemaChars().
-   */
-  const expandUnlockedNames = (catalog, rawUnlocked) => {
-    const tools = Array.isArray(catalog) ? catalog : []
-    return resolveToolNames(rawUnlocked, catalogNamesOf(tools), { sizeOf: schemaSizer(tools) }).resolved
   }
 
   /**
@@ -897,9 +980,8 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     const isSubagent = (session?.header?.delegationDepth ?? 0) > 0
     const residentForPhase = isSubagent ? subagentResidentTools : residentTools
     const compactionForPhase = isSubagent ? subagentCompactionTools : compactionTools
-    const unlocked = expandUnlockedNames(catalog, unlockedFor(session))
-    if (status.promoted) return new Set([...residentForPhase, ...unlocked, ...teamTools])
-    if (status.boundary >= 0) return new Set([...compactionForPhase, ...unlocked, ...teamTools])
+    if (startPromoted || status.promoted) return new Set([...residentForPhase, ...teamTools])
+    if (status.boundary >= 0) return new Set([...compactionForPhase, ...teamTools])
     requireTools(catalog, bootstrapTools)
     return new Set([...bootstrapTools, ...teamTools])
   }
@@ -924,22 +1006,41 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
    * (AGENTS.md still requires it) but stop claiming a host check that no longer
    * exists.
    */
+  const jobOutputResident = residentTools.includes('job_output') && subagentResidentTools.includes('job_output')
+  const bashParallelHint = 'For a slow build, test, broad search, or multi-step script, use `run_in_background: true` if useful independent work can overlap. Keep it foreground if all remaining work depends on the result. DSH delivers background completion; do not poll.'
   const TOOL_DESCRIPTION_HINTS = new Map([
-    ['edit', 'Read the file with the `read` tool before editing: it gives the exact current text, line numbers, and version. Shell dumps (`cat`/`sed -n`/`grep`) are easy to mis-copy; prefer `edit` over scripted rewrites (`sed -i`, python heredoc).'],
-    ['write', 'Read the file before overwriting so you keep the parts you did not mean to change; prefer `edit` for targeted changes.'],
-    // `job_output`/`job_list` are gateway-only in lean; without this sentence a
-    // background job looks uncollectable (observed as a dead end after a sleep denial).
-    ['bash', '`job_output` / `job_list` are gateway tools — call them through `tool_gateway` (action="call").'],
+    ['edit', 'Use for a single targeted edit when you already have the exact current text; use `multi_edit` for several separated edits in one file, and prefer `edit`/`multi_edit` over scripted rewrites (`sed -i`, python heredoc).'],
+    ['write', 'Use for new files or full rewrites; prefer `edit` or `multi_edit` for targeted changes.'],
+    ['read', 'When you know the paths, request independent files in the same step; use offset/limit for large files.'],
+    ['todo_write', 'Always batch `todo_write` in the same turn alongside your next substantive tool call(s); never spend a standalone turn only updating todos.'],
+    ['wait_agent', 'Only wait for a needed message. Use the shared task board when a decision needs current status, not as a polling loop.'],
+    // Keep bash job-collection guidance aligned with the configured resident set.
+    ['bash', jobOutputResident
+      ? `${bashParallelHint} Call \`job_output\` when the notice requests it. Use \`tool_gateway\` for \`job_list\` or \`job_kill\`.`
+      : `${bashParallelHint} Use \`tool_gateway\` for \`job_output\` when the notice requests it, or for \`job_list\` and \`job_kill\` when needed.`],
   ])
-  /** Clones are cached per registration so the wrapper allocates once per tool. */
+  const describeWithHint = (definition) => {
+    const hint = TOOL_DESCRIPTION_HINTS.get(definition?.name)
+    const addBashConcurrency = definition?.name === 'bash' && definition?.isConcurrencySafe === undefined
+    if (hint === undefined && !addBashConcurrency) return definition
+    const next = { ...definition }
+    if (hint !== undefined && typeof definition?.description === 'string') {
+      next.description = `${definition.description}\n\n${hint}`
+    }
+    if (addBashConcurrency) {
+      // Stable module-level reference so `sameDeclaration` (`Object.is`) stays constant.
+      next.isConcurrencySafe = isReadOnlyBashArgs
+    }
+    return next
+  }
+  /** Only the legacy wrapper uses this cache; the registry owns alpha.3 snapshots. */
   const hintedDefinitions = new WeakMap()
   const withDescriptionHint = (definition) => {
-    const hint = TOOL_DESCRIPTION_HINTS.get(definition?.name)
-    if (hint === undefined || typeof definition?.description !== 'string') return definition
+    if (!TOOL_DESCRIPTION_HINTS.has(definition?.name)) return definition
     const cached = hintedDefinitions.get(definition)
     if (cached !== undefined) return cached
-    const hinted = { ...definition, description: `${definition.description}\n\n${hint}` }
-    hintedDefinitions.set(definition, hinted)
+    const hinted = describeWithHint(definition)
+    if (hinted !== definition) hintedDefinitions.set(definition, hinted)
     return hinted
   }
 
@@ -1028,6 +1129,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     const resolved = await original.call(this, context)
     const agent = context?.agent
     const state = resolveStateByAgent.get(agent)
+    if (state?.admitted !== undefined && !state.admitted()) return resolved
     if (state === undefined) {
       const preset = agent?.session?.header?.agentPreset
       if (preset !== undefined && preset !== 'lean') return resolved
@@ -1063,6 +1165,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
       return name === 'run_code' ? originalExecutable.call(this, name, scope, toolSet) : undefined
     }
     const state = resolveStateByAgent.get(agent)
+    if (state?.admitted !== undefined && !state.admitted()) return originalExecutable.call(this, name, scope, toolSet)
     if (state === undefined) {
       const preset = agent?.session?.header?.agentPreset
       if (preset !== undefined && preset !== 'lean') return originalExecutable.call(this, name, scope, toolSet)
@@ -1076,6 +1179,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   /** Filter an admitted ToolSet once, instead of wrapping registrations. */
   const installResolveFilterOn = (tools, ownerAgent) => {
     if (tools === undefined || tools === null) return
+    if (typeof tools.setRoot === 'function') return
     const hasResolve = typeof tools.resolve === 'function'
     const hasExecutable = typeof tools.executable === 'function'
     if (!hasResolve && !hasExecutable) return
@@ -1116,6 +1220,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
 
   const installResolveFilter = () => {
     const tools = typeof ctx.get === 'function' ? ctx.get('tools') : undefined
+    if (typeof tools?.setRoot === 'function') return prepareToolRegistry(ctx, tools)
     installResolveFilterOn(tools)
   }
 
@@ -1127,7 +1232,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     if (session === undefined || session === null) return
     const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
     const agent = agents?.get?.(session.id)
-    if (agent === undefined || agent === null) return
+    if (agent === undefined || agent === null || agent.session !== session || !managesAgent(agent)) return
     // This plugin deliberately has no `inject: ['tools']` (it must register
     // before dsh-agent-instructions/skill). `ctx.tools` therefore throws; the
     // service accessor is the supported read path, with the agent's scoped
@@ -1135,7 +1240,8 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     const toolsService = typeof ctx.get === 'function' ? ctx.get('tools') : undefined
     try {
       const scopedTools = toolsService ?? agent?.ctx?.tools
-      const agentView = typeof scopedTools?.view === 'function' ? scopedTools.view(agent) : undefined
+      const agentView = typeof scopedTools?.view === 'function' || typeof scopedTools?.setRoot === 'function'
+        ? toolRegistryView(scopedTools, agent) : undefined
       const registrations = agentView?.registrations
       const previous = exposureCatalogByAgent.get(agent)
       let catalog = previous?.catalog
@@ -1143,7 +1249,8 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
       // coalesced callback runs. No snapshots are shared across Agent scopes.
       if (!Array.isArray(catalog) || previous.revision !== catalogRevision
         || (registrations instanceof Map && !sameRegistrations(previous.registrations, registrations))) {
-        catalog = typeof scopedTools?.schemas === 'function' ? scopedTools.schemas(agent) : []
+        catalog = typeof scopedTools?.schemas === 'function' || typeof scopedTools?.setRoot === 'function'
+          ? toolRegistrySchemas(scopedTools, agent, agentView) : []
         if (!Array.isArray(catalog)) throw new Error('tool schemas must return an array')
         exposureCatalogByAgent.set(agent, {
           catalog, revision: catalogRevision,
@@ -1181,13 +1288,18 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
       installResolveFilterOn(agent?.ctx?.tools, agent)
       installWriteGuard(agent)
       resolveStateByAgent.set(agent, {
+        admitted: managedAgents.get(agent),
         keep,
         preset: session?.header?.agentPreset,
         teamNames: TEAM_TOOL_NAMES,
         teamAllowed: new Set(teamToolsFor(catalog, session)),
       })
+      if (typeof scopedTools?.setRoot === 'function') {
+        installLeanToolRoot(agent.ctx.tools, agent, scope => resolveStateByAgent.get(scope), describeWithHint)
+      }
     } catch (error) {
       warnOnce(`${name}: tool exposure sync failed: ${String((error && error.message) || error)}`)
+      if (typeof toolsService?.setRoot === 'function') throw error
     }
   }
 
@@ -1195,7 +1307,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
    * Assemble the prompt for one step.
    *
    * Both phases share the same prompt shape (Minimal persona + non-empty
-   * plan:policy + optional team route note, allowlisted runtime facts), so the
+   * plan:policy/plan:status + optional team route note, allowlisted runtime facts), so the
    * filter no longer branches: the phase only decides the tool set, which the
    * exposure mask above already applied.
    */
@@ -1205,29 +1317,33 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     try {
       const session = context.agent?.session
       const promoted = context.agent === undefined || context.agent === null
-        ? false
-        : promotion.status(context.agent).promoted
+        ? startPromoted
+        : isPromoted(context.agent)
       // 0.2.1 (and unit fixtures) hand the assemble waterfall a `tools` array;
       // 0.2.2 removed it and narrows inside `tools.resolve()` instead. Keep the
       // old transport working when it is present without affecting 0.2.2.
+      const hasMultiEdit = residentTools.includes('multi_edit')
       if (Array.isArray(assembled?.tools)) {
         const catalog = assembled.tools
         const keep = keepToolsFor(context.agent, catalog)
-        const teamTools = teamToolsFor(catalog, session)
-        const teamSection = !userAskedForTeam(session) || teamTools.length === 0 ? [] : [{ name: 'lean:team-route', text: TEAM_ROUTE_NOTE }]
+        const teamSection = teamRouteSection(session, teamToolsFor(catalog, session))
         return {
           ...assembled,
           tools: catalog.filter((tool) => keep.has(tool.name)),
-          sections: [{ name: 'deployment:persona-prefix', text: bootstrapPersona }, ...planPolicySections(assembled), ...keptSectionsOf(assembled, keptSectionNames, promoted), ...teamSection],
+          sections: leanSections(assembled, session, bootstrapPersona, keptSectionNames, promoted, teamSection, teamArmed(session) || isSpawnedTeamChild(session), executionDiscipline, hasMultiEdit),
           contexts: keptContextsOf(assembled, keptContexts),
         }
       }
-      const catalog = catalogFor(session?.id)
+      const declarations = context.toolStep?.declarations
+      const resolved = Array.isArray(declarations) ? undefined : context.toolSet?.view?.(context.agent)
+      const catalog = Array.isArray(declarations) ? declarations
+        : resolved instanceof Map ? [...resolved.keys()].map(name => ({ name }))
+          : catalogFor(session?.id)
       const teamTools = teamToolsFor(catalog, session)
-      const teamSection = !userAskedForTeam(session) || teamTools.length === 0 ? [] : [{ name: 'lean:team-route', text: TEAM_ROUTE_NOTE }]
+      const teamSection = teamRouteSection(session, teamTools)
       return {
         ...assembled,
-        sections: [{ name: 'deployment:persona-prefix', text: bootstrapPersona }, ...planPolicySections(assembled), ...keptSectionsOf(assembled, keptSectionNames, promoted), ...teamSection],
+        sections: leanSections(assembled, session, bootstrapPersona, keptSectionNames, promoted, teamSection, teamArmed(session) || isSpawnedTeamChild(session), executionDiscipline, hasMultiEdit),
         contexts: keptContextsOf(assembled, keptContexts),
       }
     } catch (error) {
@@ -1250,7 +1366,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     ctx.on('agent/request', async (payload, next) => {
       const resolved = await next()
       const agent = payload.agent
-      if (promotion.status(agent).promoted) {
+      if (isPromoted(agent)) {
         // The next request's seed proposal carries the previous header's
         // maxTokens forward, so the injected cap must be stripped explicitly —
         // otherwise it would persist for the whole session.
@@ -1276,7 +1392,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   // Defer one full catalog sync to the next microtask so the newly registered
   // tools are marked gateway-eligible without disturbing the current step.
   let toolsChangeScheduled = false
-  installResolveFilter()
+  const registryReady = installResolveFilter()
 
   ctx.on('tools/change', () => {
     catalogRevision += 1
@@ -1287,20 +1403,53 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
       const currentAgents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
       // Invalidate synchronously, refresh once per burst. A step that already
       // observed this revision need not project the same schemas again.
-      for (const agent of currentAgents?.list?.() ?? []) syncExposure(agent.session)
+      for (const agent of currentAgents?.list?.() ?? []) {
+        if (managesAgent(agent)) syncExposure(agent.session)
+      }
     })
   })
 
-  ctx.on('agent/pre-step', async ({ agent }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next) => {
     // Downstream errors propagate untouched; only this filter's own logic is guarded.
     const decision = await next()
     if (decision.kind === 'reject') return decision
     try {
-      if (promotion.status(agent).promoted || suppressedSources.size === 0) return decision
+      const session = agent?.session
+      const incoming = Array.isArray(decision.messages) ? decision.messages : []
+      // When the top-level user explicitly invokes Agent Team or `/boost`,
+      // enable host-level `team/mode` automatically before tools.resolve() so
+      // `team_task_*` shared board tools and `team:policy` are live on step 1.
+      if (session && (session.header?.delegationDepth ?? 0) === 0 && !(step === 1 && incoming.length === 0)) {
+        const texts = []
+        for (const msg of [...(Array.isArray(messages) ? messages : []), ...incoming]) {
+          const text = userTextOf(msg)
+          if (text !== undefined) texts.push(text)
+        }
+        if (texts.length > 0) applyTeamSignal(teamState(session), texts)
+        if (userAskedForTeam(session)) {
+          const agentTeams = typeof ctx.get === 'function' ? ctx.get('agentTeams') : undefined
+          if (agentTeams && typeof agentTeams.setEnabled === 'function' && !agentTeams.isEnabled?.(agent)) {
+            await agentTeams.setEnabled(agent, true, signal)
+            syncExposure(session)
+          }
+        }
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      warnOnce(`${name}: failed to enable Agent Teams mode: ${String((error && error.message) || error)}`)
+    }
+    try {
+      if (suppressedSources.size === 0 || (!alwaysSuppressContextSources && isPromoted(agent))) return decision
       if (!Array.isArray(decision.messages)) return decision
       const kept = decision.messages.filter((message) => {
         const kind = message?.source?.kind
-        return typeof kind !== 'string' || !suppressedSources.has(kind)
+        if (typeof kind !== 'string' || !suppressedSources.has(kind)) return true
+        // 2026-12-08 红队修复：常驻拦截模式下，仅拦截由 rules-hybrid 接管的 baseline
+        // agent-instructions；放行宿主中途按需发现的子目录 AGENTS.md/CLAUDE.md（baseline !== true）。
+        if (kind === 'agent-instructions' && alwaysSuppressContextSources && isPromoted(agent) && message?.source?.baseline !== true) {
+          return true
+        }
+        return false
       })
       return kept.length === decision.messages.length ? decision : { ...decision, messages: kept }
     } catch (error) {
@@ -1309,4 +1458,5 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
       return decision
     }
   }, { prepend: true })
+  return registryReady
 }

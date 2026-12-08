@@ -8,13 +8,12 @@
  * `dsh-bash-sandbox` as the executor, so a preset cannot re-register `shell`
  * (mount fails with `service "shell" has been registered at
  * <SandboxBashExecutor>`). This seam is the one place lean can apply the same
- * policy: cap the resolved foreground wait at 30 s when the caller did not ask
- * for a specific `timeoutMs`. tool-bash then waits 30 s, prints
- * `[still running after 30000ms; moved to background job <id>]` and the job
- * keeps running; its end arrives as a message. An explicit model timeout is
- * honoured (up to the executor cap), so a deliberate long wait still works.
+ * policy: cap the default wait on the job-managed path. The native tool returns
+ * a job id at the cutoff once the process has started. The 30 s default also
+ * covers sandbox preparation, which the native tool cancels at that cutoff.
+ * An explicit `timeoutMs` and the executor's own lower default still apply.
  *
- * Measured in session-example: 582 bash calls, p95 59.8 s, 42 calls > 30 s,
+ * Measured in session-f3e29bde: 582 bash calls, p95 59.8 s, 42 calls > 30 s,
  * 30 > 60 s, 82.7 minutes of foreground waiting in one session.
  *
  * shell-space-normalizer (0.1.7 executor API) — isolated wrapper for the
@@ -72,7 +71,7 @@ export const name = 'shell-space-normalizer-020'
 /** The captured host shell service must exist before this wrapper can run. */
 export const inject = ['leanShellParent']
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   const parent = ctx.leanShellParent?.shell
   if (parent === undefined || parent === null || typeof parent.resolve !== 'function') {
     throw new TypeError(`${name}: leanShellParent.shell.resolve is not available`)
@@ -83,7 +82,10 @@ export function apply(ctx) {
     )
   }
 
-  const FOREGROUND_WAIT_MS = 30_000
+  const foregroundWaitMs = config.foregroundWaitMs ?? 30_000
+  if (!Number.isSafeInteger(foregroundWaitMs) || foregroundWaitMs <= 0) {
+    throw new TypeError(`${name}: foregroundWaitMs must be a positive integer`)
+  }
   /** A cap is only safe when a job registry can adopt the timed-out command. */
   const jobsAvailable = () => {
     try {
@@ -95,17 +97,13 @@ export function apply(ctx) {
   /** Cap only the default wait: an explicit caller timeout is a deliberate choice. */
   const withForegroundWaitCap = (request) => {
     const spec = parent.resolve(withExecutablePath(request))
-    if (request?.timeoutMs !== undefined) return spec
+    // 原生 Bash 只有在作业管理路径使用 onExpiry: none。若登记失败，
+    // 它会重新 resolve 并按普通前台 deadline 终止进程，此时保留宿主时限。
+    if (request?.onExpiry !== 'none' || request.timeoutMs !== undefined) return spec
     if (spec === null || typeof spec !== 'object' || typeof spec.timeoutMs !== 'number') return spec
-    if (spec.timeoutMs <= FOREGROUND_WAIT_MS) return spec
-    // Without a job registry tool-bash kills the command at its timeout instead
-    // of promoting it; capping then would truncate legitimate long commands.
+    if (spec.timeoutMs <= foregroundWaitMs) return spec
     if (!jobsAvailable()) return spec
-    try {
-      return { ...spec, timeoutMs: FOREGROUND_WAIT_MS }
-    } catch {
-      return spec
-    }
+    return { ...spec, timeoutMs: foregroundWaitMs }
   }
 
   const wrapper = {

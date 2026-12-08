@@ -111,7 +111,7 @@ test('native gateway single and batch calls summarize without rerunning the MCP 
   }
   ctx.tools.register(tool)
   markGatewayEligible(tool, undefined, agent)
-  gateway({ tools: ctx.tools, get: f.ctx.get })
+  await gateway({ tools: ctx.tools, get: f.ctx.get })
   const call = async args => (await ctx.tools.execute({
     calls: [{ id: `rea-outer-${runs}`, name: 'tool_gateway', arguments: JSON.stringify(args) }],
     agent, signal: new AbortController().signal,

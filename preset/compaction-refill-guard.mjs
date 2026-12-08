@@ -1,4 +1,6 @@
 /** LEAN-local guard around the public compaction service, not the host engine. */
+import { installCompactionHook } from './compaction-hook-slot.mjs?release=20261208-final'
+
 export const name = 'lean-compaction-refill-guard'
 export const inject = ['compaction']
 export const RAPID_REFILL_LIMIT = 3
@@ -30,9 +32,10 @@ const isTinySummaryError = error =>
 
 export function apply(ctx) {
   // `ctx.compaction` is a READ proxy: writes never reach the underlying
-  // instance, and the engine's own automatic hook calls `this.compactIfNeeded`
-  // directly. `ctx.get` returns the real instance, so an own-property override
-  // here is what that internal `this` call actually resolves to.
+  // instance, and the engine's own automatic hooks call `this.compactPressure`
+  // (pre-step pressure through compactIfNeeded, model switch directly).
+  // `ctx.get` returns the real instance, so an own-property override here is
+  // what those internal `this` calls actually resolve to.
   const engine = ctx.get('compaction')
   if (engine === undefined) throw new Error(`${name}: compaction service is not available`)
   const states = new WeakMap()
@@ -46,30 +49,38 @@ export function apply(ctx) {
     return state
   }
   const replace = (method, wrap) => {
-    const descriptor = Object.getOwnPropertyDescriptor(engine, method)
-    const original = engine[method]
-    if (typeof original !== 'function') throw new TypeError(`${name}: compaction.${method} is missing`)
-    const replacement = wrap(original.bind(engine))
-    ctx.effect(() => {
-      engine[method] = replacement
-      return () => {
-        if (engine[method] !== replacement) return
-        if (descriptor) Object.defineProperty(engine, method, descriptor)
-        else delete engine[method]
-      }
-    })
+    installCompactionHook(ctx, engine, method, { ownerKey: name, priority: 100, wrap })
   }
 
-  replace('compactIfNeeded', original => async (agent, trigger, signal) => {
-    signal.throwIfAborted()
+  // One automatic-compaction span: sets the operation the region wrapper reads.
+  // Nested calls (compactIfNeeded → compactPressure) reuse the outer operation
+  // instead of tripping the overlap check.
+  const withOperation = async (agent, run) => {
     const session = agent.session
-    if (operations.has(session)) throw new Error(`${name}: overlapping automatic compaction`)
+    if (operations.has(session)) return run()
     const state = stateFor(session)
     if (state.blocked) throw state.blocked
     const operation = { recorded: false }
     operations.set(session, operation)
-    try { return await original(agent, trigger, signal) }
-    finally { operations.delete(session) }
+    try { return await run() } finally { operations.delete(session) }
+  }
+
+  // `compactPressure` is the shared entry for every automatic pressure check:
+  // the pre-step path reaches it through compactIfNeeded, and the host's model
+  // switch calls it directly with the proposed header. Wrapping it makes the
+  // breaker cover model switches too.
+  replace('compactPressure', original => async (agent, header, signal, requireBelowThreshold) => {
+    signal.throwIfAborted()
+    return withOperation(agent, () => original(agent, header, signal, requireBelowThreshold))
+  })
+
+  // Overflow recovery builds its range directly instead of pricing a route, so
+  // it never reaches compactPressure. Keep it inside an operation span too:
+  // those refills counted toward the rapid streak before the model-switch fix.
+  replace('compactIfNeeded', original => async (agent, trigger, signal) => {
+    if (trigger === 'pressure') return original(agent, trigger, signal)
+    signal.throwIfAborted()
+    return withOperation(agent, () => original(agent, trigger, signal))
   })
 
   replace('compactRegion', original => async (start, end, agent, signal) => {

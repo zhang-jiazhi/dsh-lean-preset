@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "ELECTRON_RUN_AS_NODE=1 DSH_TEST_RUNTIME_ROOT='/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh' '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' --expose-internals --test tests/*.test.mjs"
+    "test": "ELECTRON_RUN_AS_NODE=1 DSH_TEST_RUNTIME_ROOT=\"${DSH_TEST_RUNTIME_ROOT:-/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh}\" '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' --expose-internals --test tests/*.test.mjs"
   },
-  "description": "Lean preset (0.1.7 agent-preset declaration) migrated from the legacy .agent-presets directory format.",
+  "description": "LEAN preset: bounded full rules, on-demand tools, and a scope-aware capability catalog.",
   "dsh": {
     "bundle": {
       "patch": "./lean.patch.yml"

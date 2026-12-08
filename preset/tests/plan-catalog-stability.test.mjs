@@ -1,14 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFile } from 'node:fs/promises'
-import { runtimeRequire } from './runtime-helper.mjs'
+import { loadEntryYaml } from './entry-schema.mjs'
 
-const yaml = runtimeRequire('js-yaml')
-const { entryListSchema } = runtimeRequire('@deepseek-ai/cordis-plugin-include')
-const patch = yaml.load(
-  await readFile(new URL('../lean.patch.yml', import.meta.url), 'utf8'),
-  { schema: entryListSchema },
-)
+const patch = await loadEntryYaml()
 const preset = patch.flatMap(row => row.insert ?? []).find(row => row.id === 'preset-lean')
 const plugins = preset.config.plugins
 const bootstrap = plugins.find(row => row.id === 'tool-bootstrap')

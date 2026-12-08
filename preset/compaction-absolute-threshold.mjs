@@ -9,14 +9,14 @@
  * `min(contextWindow * thresholdRatio, contextWindow - reserved - headroom)`,
  * and an exact `modelPolicies` entry is the only other knob. An exact-match
  * table cannot be kept correct here: providers are registered at RUNTIME by
- * plugins (this install's `relay-cn` route exists only because
- * `llm-relay` registers it, `proxy-api` likewise), so a table written
+ * plugins (this install's `workbuddy-cn` route exists only because
+ * `llm-workbuddy` registers it, `cliproxyapi` likewise), so a table written
  * from `cordis.patch.yml` silently misses them. A missed route does not fail
  * loudly — it falls back to `thresholdRatio`, which is exactly the ratio
  * behavior this change exists to remove (on a 1M window, 0.6 means compaction
  * only fires at 600k tokens). Measured 2026-09-24: the static table written
  * from the patch file named `alibaba/deepseek-v4.1-flash`, while the route the
- * session actually used was `relay-cn/deepseek-v4.1-flash`.
+ * session actually used was `workbuddy-cn/deepseek-v4.1-flash`.
  *
  * Instead, this plugin reads the LIVE context window per request through the
  * `llm` service and rewrites the policy that `compaction-basic` will resolve
@@ -46,6 +46,8 @@
  *     fallback below matches what lean.patch.yml mounts.
  */
 
+import { installCompactionHook } from './compaction-hook-slot.mjs?release=20261208-final'
+
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'lean-compaction-absolute-threshold'
 
@@ -64,7 +66,7 @@ const DEFAULT_RETAIN_TOKENS = 80_000
  * The engine derives the threshold from the window with the reserved completion
  * tokens already subtracted, so an absolute budget only makes sense while
  * `window - reserved` leaves room for both the budget and the tail. A 262k
- * window with a 128k request reservation (router-responses/model-a,
+ * window with a 128k request reservation (agentrouter-responses/gpt-6-astra,
  * measured) already resolves to ~69k under the 0.6 default, and forcing 200k
  * there would be ABOVE the window's own budget: the policy would either be
  * rejected or never fire.
@@ -78,7 +80,154 @@ const MAX_THRESHOLD = 600_000
 const DEFAULT_BASE_RATIO = 0.6
 const DEFAULT_BASE_HEADROOM = 65_536
 
+/** Matches @deepseek-ai/dsh-token-meter/src/estimate.ts density constants. */
+const CHARS_PER_TOKEN = 4
+const BLOCK_OVERHEAD = 4
+
 const positiveInt = (value, fallback) => (Number.isSafeInteger(value) && value > 0 ? value : fallback)
+const nonNegFinite = (value) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined)
+
+function estimateReasoningTokens(message) {
+  if (!Array.isArray(message?.content)) return 0
+  let tokens = 0
+  for (const block of message.content) {
+    if (block?.type === 'reasoning' && typeof block.text === 'string') {
+      tokens += Math.ceil(block.text.length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD
+    }
+  }
+  return tokens
+}
+
+function usageOfEvent(event) {
+  const direct = event?.data?.usage
+  if (direct !== undefined && direct !== null && typeof direct === 'object') return direct
+  const stream = event?.data?.stream
+  if (!Array.isArray(stream)) return undefined
+  for (let i = stream.length - 1; i >= 0; i -= 1) {
+    const record = stream[i]
+    const chunk = record?.type === 'chunk' ? record.chunk : record
+    if (chunk?.type === 'usage' && chunk.usage !== undefined && chunk.usage !== null) return chunk.usage
+  }
+  return undefined
+}
+
+/**
+ * Recompute real next-request prompt pressure when `tokenMeter.measure()` fell
+ * back to its inflated heuristic solely because historical `reasoning` blocks
+ * are counted at `chars / 4` even on routes that do not replay prior CoT.
+ *
+ * Returns `undefined` (fail-closed -> delegate to native compaction) whenever:
+ *   - `measurement.baseline.kind !== 'estimated'` (provider usage was already used)
+ *   - route changed since the latest surface `assistant/message`
+ *   - provider usage is absent or non-positive
+ *   - a surface rewrite or header change occurred after that anchor
+ *   - the surface contains no historical `reasoning` blocks
+ *
+ * Uses `max(providerProjected, nonReasoningFloor)` so:
+ *   - routes that DO replay reasoning still trigger on time via `providerProjected`
+ *   - broken relays reporting tiny fake usage still trigger via `nonReasoningFloor`
+ *   - large new tool results after the anchor are counted via `postAnchorSurfaceTokens`
+ */
+export function effectivePressureFor(session, header, measurement) {
+  if (measurement?.baseline?.kind !== 'estimated') return undefined
+  const target = header?.config
+  if (typeof target?.provider !== 'string' || target.provider.length === 0) return undefined
+  if (typeof target?.model !== 'string' || target.model.length === 0) return undefined
+  const surfaceNodes = session?.surface?.nodes
+  const pricedNodes = measurement?.nodes
+  if (!Array.isArray(surfaceNodes) || !Array.isArray(pricedNodes) || surfaceNodes.length === 0) return undefined
+  if (surfaceNodes.length !== pricedNodes.length || typeof session.eventAt !== 'function') return undefined
+
+  let anchorIdx = -1
+  let anchorSeq = -1
+  let providerUsageTotal = 0
+  for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+    const seq = surfaceNodes[i]
+    if (pricedNodes[i]?.seq !== seq) return undefined
+    const event = session.eventAt(seq)
+    if (event?.type !== 'assistant/message') continue
+    const source = event.data?.message?.source
+    if (source?.provider !== target.provider || source?.model !== target.model) return undefined
+    const usage = usageOfEvent(event)
+    const inputTokens = nonNegFinite(usage?.inputTokens)
+    const outputTokens = nonNegFinite(usage?.outputTokens)
+    if (inputTokens === undefined || outputTokens === undefined) return undefined
+    const cacheReadTokens = nonNegFinite(usage?.cacheReadTokens) ?? 0
+    const cacheWriteTokens = nonNegFinite(usage?.cacheWriteTokens) ?? 0
+    const providerPrompt = inputTokens + cacheReadTokens + cacheWriteTokens
+    if (providerPrompt <= 0) return undefined
+    anchorIdx = i
+    anchorSeq = seq
+    providerUsageTotal = providerPrompt + outputTokens
+    break
+  }
+  if (anchorIdx < 0) return undefined
+
+  if (Number.isSafeInteger(session.seq) && session.seq > anchorSeq + 1) {
+    for (let seq = anchorSeq + 1; seq < session.seq; seq += 1) {
+      const event = session.eventAt(seq)
+      if (event?.type === 'compaction/summary' || event?.type === 'compaction/prune') return undefined
+      if (event?.type === 'request/header' && event.data?.reason === 'change') return undefined
+      if (event?.type === 'assistant/message') return undefined
+    }
+  }
+
+  let postAnchorSurfaceTokens = 0
+  for (let i = anchorIdx + 1; i < pricedNodes.length; i += 1) {
+    const nodeTokens = nonNegFinite(pricedNodes[i]?.tokens)
+    if (nodeTokens === undefined) return undefined
+    postAnchorSurfaceTokens += nodeTokens
+  }
+
+  let historicalReasoningTokens = 0
+  for (let i = 0; i <= anchorIdx; i += 1) {
+    const event = session.eventAt(surfaceNodes[i])
+    if (event?.type !== 'assistant/message') continue
+    const message = typeof session.deriveEventMessage === 'function'
+      ? session.deriveEventMessage(event)
+      : event.data?.message
+    historicalReasoningTokens += estimateReasoningTokens(message)
+  }
+  if (historicalReasoningTokens <= 0) return undefined
+
+  const rawTotalTokens = nonNegFinite(measurement.totalTokens)
+  if (rawTotalTokens === undefined) return undefined
+  const providerProjected = providerUsageTotal + postAnchorSurfaceTokens
+  const nonReasoningFloor = Math.max(0, rawTotalTokens - historicalReasoningTokens)
+  return {
+    effectiveTokens: Math.max(providerProjected, nonReasoningFloor),
+    providerProjected,
+    nonReasoningFloor,
+    historicalReasoningTokens,
+    rawTotalTokens,
+  }
+}
+
+function resolvedThresholdTokens(engineConfig, target, routeInfo) {
+  if (!routeInfo || !Number.isSafeInteger(routeInfo.contextWindow) || routeInfo.contextWindow <= 0) return undefined
+  const override = Array.isArray(engineConfig?.modelPolicies)
+    ? engineConfig.modelPolicies.find((entry) => entry?.provider === target.provider && entry?.model === target.model)
+    : undefined
+  const ratio = Number.isFinite(override?.thresholdRatio) && override.thresholdRatio > 0
+    ? override.thresholdRatio
+    : Number.isFinite(engineConfig?.thresholdRatio) && engineConfig.thresholdRatio > 0
+      ? engineConfig.thresholdRatio
+      : DEFAULT_BASE_RATIO
+  const headroom = Number.isSafeInteger(override?.headroomTokens) && override.headroomTokens >= 0
+    ? override.headroomTokens
+    : Number.isSafeInteger(engineConfig?.headroomTokens) && engineConfig.headroomTokens >= 0
+      ? engineConfig.headroomTokens
+      : DEFAULT_BASE_HEADROOM
+  const reserved = Number.isSafeInteger(target.maxTokens) && target.maxTokens >= 0
+    ? target.maxTokens
+    : Number.isSafeInteger(routeInfo.defaultMaxTokens) && routeInfo.defaultMaxTokens >= 0
+      ? routeInfo.defaultMaxTokens
+      : 0
+  const messageBudget = routeInfo.contextWindow - reserved
+  const pressureBudget = messageBudget - headroom
+  if (messageBudget <= 0 || pressureBudget <= 0) return undefined
+  return Math.floor(Math.min(routeInfo.contextWindow * ratio, pressureBudget))
+}
 
 /**
  * One route's desired policy, or undefined when the absolute budget does not
@@ -132,8 +281,8 @@ export function apply(ctx, config = {}) {
   const engine = ctx.get('compaction')
   if (engine === undefined) throw new Error(`${name}: compaction service is not available`)
   const options = { thresholdTokens, retainTokens, minWindowTokens }
-  /** Resolved window per `${provider}/${model}`, so the lookup runs once per route. */
-  const windows = new Map()
+  /** Resolved window + defaultMaxTokens per `${provider}/${model}`, looked up once per route. */
+  const routeInfos = new Map()
   /** Last fields written per route, so an unchanged decision does not churn the config array. */
   const applied = new Map()
   /**
@@ -148,48 +297,49 @@ export function apply(ctx, config = {}) {
    */
   const originals = new Map()
 
-  /** The routed provider/model of this agent's latest durable request. */
-  const targetOf = (agent) => {
-    const header = agent?.session?.requestHeader?.()?.config
-    if (header === undefined || typeof header.provider !== 'string' || typeof header.model !== 'string') return undefined
-    if (header.provider.length === 0 || header.model.length === 0) return undefined
-    return { provider: header.provider, model: header.model, maxTokens: header.maxTokens }
+  /**
+   * The routed provider/model this compression is priced for. `compactPressure`
+   * receives the header it is about to price, which is the PROPOSED route during
+   * a model switch; falling back to the durable request header keeps the
+   * ordinary pre-step path unchanged.
+   */
+  const targetOf = (agent, header) => {
+    const config = header?.config ?? agent?.session?.requestHeader?.()?.config
+    if (config === undefined || typeof config.provider !== 'string' || typeof config.model !== 'string') return undefined
+    if (config.provider.length === 0 || config.model.length === 0) return undefined
+    return { provider: config.provider, model: config.model, maxTokens: config.maxTokens }
   }
 
-  const windowFor = async (target, signal) => {
+  const routeInfoFor = async (target, signal) => {
     const key = `${target.provider}\u0000${target.model}`
-    let window = windows.get(key)
-    if (window === undefined) {
+    let routeInfo = routeInfos.get(key)
+    if (routeInfo === undefined) {
       const info = await ctx.llm.resolveModelInfo(target.provider, target.model, signal)
-      window = info?.context?.contextWindow
-      if (!Number.isSafeInteger(window) || window <= 0) return undefined
-      windows.set(key, window)
+      const contextWindow = info?.context?.contextWindow
+      if (!Number.isSafeInteger(contextWindow) || contextWindow <= 0) return undefined
+      const defaultMaxTokens = Number.isSafeInteger(info?.defaultMaxTokens) && info.defaultMaxTokens >= 0
+        ? info.defaultMaxTokens
+        : undefined
+      routeInfo = { contextWindow, defaultMaxTokens }
+      routeInfos.set(key, routeInfo)
     }
-    return window
+    return routeInfo
   }
 
   /**
    * Own-property override on the REAL instance: `ctx.compaction` is a read
-   * proxy, but `compactIfNeeded` is documented as dynamically dispatched so
-   * subclass overrides are honored at event time. The effect owns both the
-   * install and the restore, and restores the exact previous descriptor, so a
-   * sibling wrapper (compaction-refill-guard) is put back unchanged.
+   * proxy. The engine dispatches `compactPressure` dynamically (both the
+   * pre-step path and the model-switch check call it on the instance), so a
+   * single wrapper sees every automatic pressure check. The effect owns both
+   * the install and the restore, and restores the exact previous descriptor,
+   * so a sibling wrapper (compaction-refill-guard) is put back unchanged.
    */
   const replace = (method, wrap) => {
-    const descriptor = Object.getOwnPropertyDescriptor(engine, method)
-    const original = engine[method]
-    if (typeof original !== 'function') throw new TypeError(`${name}: compaction.${method} is missing`)
-    const replacement = wrap(original.bind(engine))
-    ctx.effect(() => {
-      engine[method] = replacement
-      return () => {
-        // The policy edits live in `engine.config`, not in the method wrapper,
-        // so unloading must undo them explicitly.
-        restorePolicies()
-        if (engine[method] !== replacement) return
-        if (descriptor) Object.defineProperty(engine, method, descriptor)
-        else delete engine[method]
-      }
+    installCompactionHook(ctx, engine, method, {
+      ownerKey: name,
+      priority: 50,
+      wrap,
+      onDispose: restorePolicies,
     })
   }
 
@@ -211,13 +361,18 @@ export function apply(ctx, config = {}) {
    * 0.2 must not be raised to the plugin's ratio just because the global
    * default is higher.
    */
-  const retune = async (agent, signal) => {
+  const retune = async (agent, signal, header) => {
+    if (!Array.isArray(engine.config.modelPolicies)) return undefined
+    const target = targetOf(agent, header)
+    if (target === undefined) return undefined
+    const routeInfo = await routeInfoFor(target, signal)
+    if (routeInfo === undefined) return undefined
+    const meta = { target, routeInfo }
+    const window = routeInfo.contextWindow
+    // Another pressure check or an external edit can replace the array during
+    // lookup. Read the live array and merge into it without another await.
     const existing = engine.config.modelPolicies
-    if (!Array.isArray(existing)) return
-    const target = targetOf(agent)
-    if (target === undefined) return
-    const window = await windowFor(target, signal)
-    if (window === undefined) return
+    if (!Array.isArray(existing)) return meta
     const key = `${target.provider}\u0000${target.model}`
     const sameRoute = (entry) => entry?.provider === target.provider && entry?.model === target.model
     const current = existing.find(sameRoute)
@@ -255,12 +410,19 @@ export function apply(ctx, config = {}) {
       // Nothing was written → leave it alone; otherwise undo only our fields.
       if (!applied.has(key)) {
         originals.delete(key)
-        return
+        return meta
       }
       undoRoute(key)
-      return
+      return meta
     }
-    if (last !== undefined && last.thresholdRatio === policy.thresholdRatio && last.retainTokens === policy.retainTokens) return
+    // A cached decision is only valid while the live entry still carries the
+    // exact values this plugin wrote. An external edit to either field means
+    // the next pressure check must retake the route, not trust `applied`.
+    const stillOurs = last !== undefined
+      && current !== undefined
+      && current.thresholdRatio === last.thresholdRatio
+      && current.retainTokens === last.retainTokens
+    if (stillOurs && last.thresholdRatio === policy.thresholdRatio && last.retainTokens === policy.retainTokens) return meta
     // Merge over the CURRENT entry, not the stale snapshot: external edits to
     // summarization/retries made since the plugin wrote are preserved.
     const next = {
@@ -284,6 +446,7 @@ export function apply(ctx, config = {}) {
     }
     if (!placed) modelPolicies.unshift(next)
     engine.config = { ...engine.config, modelPolicies }
+    return meta
   }
 
   /**
@@ -338,18 +501,44 @@ export function apply(ctx, config = {}) {
     originals.clear()
   }
 
-  replace('compactIfNeeded', original => async (agent, trigger, signal) => {
-    // Only the pressure path is policy-driven; an explicit overflow recovery
-    // must keep working with whatever the deployment configured.
-    if (trigger === 'pressure') {
+  const shouldSkipPhantomPressure = (agent, header, signal, meta) => {
+    if (!meta || signal?.aborted) return false
+    const effectiveThreshold = resolvedThresholdTokens(engine.config, meta.target, meta.routeInfo)
+    if (effectiveThreshold === undefined || effectiveThreshold <= 0) return false
+    const meter = ctx.get?.('tokenMeter')
+    const session = agent?.session
+    if (typeof meter?.measure !== 'function' || session === undefined) return false
+    const effectiveHeader = header ?? session.requestHeader?.()
+    if (effectiveHeader === undefined) return false
+    const measurement = meter.measure(session, effectiveHeader)
+    if (!Number.isFinite(measurement?.totalTokens) || measurement.totalTokens < effectiveThreshold) return false
+    const pressure = effectivePressureFor(session, effectiveHeader, measurement)
+    if (pressure === undefined) return false
+    return pressure.effectiveTokens < effectiveThreshold
+  }
+
+  // Wrap the method that actually prices a request, not only the pre-step
+  // entry point: the host's model-switch check calls `compactPressure` with
+  // the PROPOSED header directly (`dsh-compaction-basic`: agent/request →
+  // this.compactPressure(agent, header, signal, true)). Wrapping
+  // `compactIfNeeded` alone left model switches on the route's original ratio.
+  // Overflow recovery never reaches this method, so it keeps its own policy.
+  replace('compactPressure', original => async (agent, header, signal, requireBelowThreshold) => {
+    let meta
+    try {
+      meta = await retune(agent, signal, header)
+    } catch (error) {
+      // A tuning failure must never stop compaction from running: the engine's
+      // own threshold is still in force, so fall through to the original.
+      ctx.logger?.warn?.(`${name}: could not resolve the routed context window: ${String(error?.message ?? error)}`)
+    }
+    if (!requireBelowThreshold && meta !== undefined) {
       try {
-        await retune(agent, signal)
+        if (shouldSkipPhantomPressure(agent, header, signal, meta)) return null
       } catch (error) {
-        // A tuning failure must never stop compaction from running: the engine's
-        // own threshold is still in force, so fall through to the original.
-        ctx.logger?.warn?.(`${name}: could not resolve the routed context window: ${String(error?.message ?? error)}`)
+        ctx.logger?.warn?.(`${name}: real-pressure gate check failed, falling back to native compaction: ${String(error?.message ?? error)}`)
       }
     }
-    return original(agent, trigger, signal)
+    return original(agent, header, signal, requireBelowThreshold)
   })
 }

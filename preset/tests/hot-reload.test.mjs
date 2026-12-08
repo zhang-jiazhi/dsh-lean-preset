@@ -9,7 +9,7 @@
 // newer generation atomically replace the older wrapper.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { runtime, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from './runtime-helper.mjs'
+import { runtime, mountAgentLoopTestDependencies, mountAgentLoopTestHarness, captureTools } from './runtime-helper.mjs'
 
 const { Context } = await runtime('@deepseek-ai/cordis')
 const { LlmAdapter } = await runtime('@deepseek-ai/dsh-llm')
@@ -153,7 +153,7 @@ test('a pre-20261106 prototype wrapper is detected and demands a real restart', 
   assert.ok(warnings.some(message => /pre-20261106 resolve wrapper/.test(message)), 'the legacy wrapper must be reported')
   assert.ok(warnings.some(message => /RESTART the host/.test(message)), 'the only safe migration is a restart')
   assert.equal(tools[INSTALL_KEY], undefined, 'the new generation must not wrap a closure it cannot read')
-  assert.ok(infos.some(message => /release 20261110-catalog active/.test(message)), 'the mounted release must be visible')
+  assert.ok(infos.some(message => /release 20261208-parallel active/.test(message)), 'the mounted release must be visible')
 })
 
 test('a legacy instance wrapper over a reachable prototype method is detached', async () => {
@@ -199,7 +199,7 @@ test('the real ToolsService serves an Agent created before and after the new gen
   second.followup(prompt('second-start'))
   await second.whenIdle()
 
-  const visible = async agent => [...(await ctx.tools.resolve({ agent, signal: new AbortController().signal })).view(agent).keys()].sort()
+  const visible = async agent => [...(await captureTools(ctx.tools, agent)).view(agent).keys()].sort()
   // The wrapper installed by generation B must find the state written for the
   // first Agent (generation A) and the second (generation B); the old failure
   // was "LEAN resolve exposure state is unavailable for this Agent".

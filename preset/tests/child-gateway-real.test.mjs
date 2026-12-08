@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import * as bootstrapPlugin from '../tool-bootstrap.mjs'
 import * as gatewayPlugin from '../tool-gateway.mjs'
-import { runtime, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from './runtime-helper.mjs'
+import { runtime, mountAgentLoopTestDependencies, mountAgentLoopTestHarness, captureTools, toolView } from './runtime-helper.mjs'
 
 const { Context } = await runtime('@deepseek-ai/cordis')
 const { LlmAdapter } = await runtime('@deepseek-ai/dsh-llm')
@@ -79,11 +79,11 @@ test('a real delegation child can call subagent through the gateway; the parent 
   child.followup(prompt('child-start'))
   await child.whenIdle()
 
-  const visible = async agent => [...(await ctx.tools.resolve({ agent, signal: new AbortController().signal })).view(agent).keys()].sort()
+  const visible = async agent => [...(await captureTools(ctx.tools, agent)).view(agent).keys()].sort()
   assert.deepEqual(await visible(child), ['bash', 'tool_gateway'], 'the child catalog hides subagent')
   assert.deepEqual(await visible(parent), ['bash', 'subagent', 'tool_gateway'], 'the parent keeps subagent resident')
 
-  const gatewayTool = ctx.tools.view().visible.get('tool_gateway')
+  const gatewayTool = toolView(ctx.tools).visible.get('tool_gateway')
   assert.ok(gatewayTool)
   const call = agent => gatewayTool.execute(
     { action: 'call', name: 'subagent', input: {} },

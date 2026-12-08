@@ -11,13 +11,25 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.0-rc <5",
-    "@deepseek-ai/dsh-tools": ">=0.0.1-rc <2",
-    "@deepseek-ai/dsh-ptc-runtime": ">=0.0.1-rc <2"
+    "@deepseek-ai/dsh-ptc-runtime": ">=0.0.1-rc <2",
+    "@deepseek-ai/dsh-tools": ">=0.0.1-rc <2"
   },
   "license": "MIT",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@deepseek-ai/dsh-ptc-runtime": "0.2.3-alpha.4",
+    "@types/node": "^22.20.7",
+    "tsrs": "7.1.0-beta.tsrs5",
+    "typescript": "6.0.3",
+    "typescript7": "npm:typescript@7.1.0-beta"
+  },
+  "scripts": {
+    "typecheck": "node scripts/tsc-compat.mjs -p tsconfig.json --noEmit",
+    "build": "node scripts/tsc-compat.mjs -p tsconfig.json"
   }
 }

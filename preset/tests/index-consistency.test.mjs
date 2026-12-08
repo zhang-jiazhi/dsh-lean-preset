@@ -1,61 +1,25 @@
-// Index↔composition consistency guard (2026-09-22).
-//
-// The dead-entry incident this guards against: UNLOCKABLE_INDEX promised tools
-// that the mounted composition did not provide (mcp servers disabled in
-// lean.patch.yml, names never registered by any plugin). A model that reads a
-// promise and unlocks it burns one round on a guaranteed "No tools match".
-//
-// Static by design: the composition lives in standing mount, unavailable to a
-// unit test. 20261017-audit-p0: keep this list in sync with the 0.2.1 live
-// catalog; the previous 0.1.7 assumptions missed browser_/session_/terminal_. What IS checkable here is the source of both promises:
-//   - every mcp__<server>__* promise maps to an ENABLED mcp-client row
-//     (lean.patch.yml) — a disabled row must never be promised;
-//   - truly dead/renamed names (dev_config_effective, sidebar_*, cordis_define…)
-//     never appear in the index; live 0.2.1 families are allowed;
-//   - host-layer whitelist stays explicit: anything the index promises that is
-//     NOT declared in lean.patch.yml must be listed in HOST_LAYER_TOOLS with a
-//     comment of who registers it.
+// Gateway family↔composition consistency guard (2026-09-22).
+// The gateway description is the only family index now; it must not promise
+// disabled MCP rows or names removed from the host catalog.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { access, readFile } from 'node:fs/promises'
-import { runtimeRequire } from './runtime-helper.mjs'
-import { TOOL_BUNDLES, UNLOCKABLE_INDEX } from '../dev-tool-search.mjs'
+import { loadEntryYaml } from './entry-schema.mjs'
+import { apply as gateway } from '../tool-gateway.mjs'
 
-const { entryListSchema } = runtimeRequire('@deepseek-ai/cordis-plugin-include')
 const allRows = (rows) => rows.flatMap(row => (row.config && Array.isArray(row.config) ? allRows(row.config) : [row]))
-const indexText = UNLOCKABLE_INDEX.join('\n')
+let gatewayTool
+gateway({ tools: { register: value => { gatewayTool = value } } })
+const indexText = gatewayTool.description
 
 // MCP servers lean.patch.yml can expose, with their ENABLED state as mounted.
-const patch = runtimeRequire('js-yaml').load(await readFile(new URL('../lean.patch.yml', import.meta.url), 'utf8'), { schema: entryListSchema })
-const plugins = allRows(patch.flatMap(row => row.insert ?? [])).filter(row => row.id !== undefined)
+const patch = await loadEntryYaml()
 const presetRows = allRows(patch.flatMap(row => row.insert ?? []).find(row => row.id === 'preset-lean').config.plugins)
 const mcpServers = new Map()
 for (const row of presetRows) {
   if (row.name !== '@deepseek-ai/dsh-mcp-client') continue
   mcpServers.set(row.config.serverName, row.disabled !== true)
 }
-
-// Names published by host-layer bundles (not declared in lean.patch.yml), each
-// verified against its registration point at 2026-09-22. `prefix` covers a
-// whole family (memory_*, dev_*, mcp-playwright provider); `tools` lists names
-// one by one.
-const HOST_LAYER_TOOLS = [
-  { tools: ['tavily_search', 'anysearch_search', 'exa_search', 'deepseek_search', 'deepseek_fetch'], registrar: '@local/example-search-aggregator (profiles/desktop bundle)' },
-  { prefix: 'memory_', registrar: '@modusensus/dsh-mneme (desktop profile; memory_save/search/list/update/delete/forget/archive/get/runtime)' },
-  { tools: ['spawn_teammate', 'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update', 'wait_agent', 'send_message', 'list_agents', 'interrupt_agent'], registrar: '@deepseek-ai/dsh-experimental-tool-agent-team' },
-  { tools: ['batch'], registrar: '@local/dsh-lean-batch (local-plugins, runtime-injected)' },
-  { prefix: 'dev_', registrar: 'dsh-super-injector (host bundle; dev_scaffold_plugin, dev_stage_*, …)' },
-  // 20261017-audit-p0: 0.2.1 live families that were missing from the old index.
-  { prefix: 'browser_', registrar: 'profiles/desktop @deepseek-ai/dsh-browser-use (sidebar browser provider)' },
-  { prefix: 'session_', registrar: 'dsh-base session-query-sqlite (session_search / session_event_* / session_trace)' },
-  { prefix: 'terminal_', registrar: 'dsh-base terminal-bash (terminal_open/send/read/signal/close/list)' },
-  { prefix: 'translate_', registrar: '@dsh-external/dsh-immersive-translate (translate_text / translate_page)' },
-  { prefix: 'job_', registrar: 'dsh-base tool-jobs (job_list / job_output / job_kill)' },
-  { prefix: 'user_terminal_', registrar: '@deepseek-ai/dsh-terminal-panel (desktop 0.2.2-rc.2; terminal panel user sessions)' },
-  { tools: ['create_worktree', 'working_directory', 'load_workspace_dependencies'], registrar: 'dsh-base working-directory / experimental-tool-worktree' },
-  { tools: ['search_history', 'history_context', 'search_provider_status'], registrar: '@local/example-search-history + @local/example-search-aggregator' },
-  { tools: ['list_subagent_models'], registrar: '@deepseek-ai/dsh-tool-subagent (model selection)' },
-]
 
 // Never-registered / renamed names. Their presence in the index is the bug.
 // 20261017-audit-p0: terminal_open/send/read/signal/close/list are real in
@@ -65,11 +29,7 @@ const DEAD_NAMES = [
   'dev_config_effective', 'cordis_define', 'cordis_run', 'cordis_stop',
 ]
 
-test('every promised mcp server is exposed by an enabled row or a host provider', () => {
-  // 20261017-audit-p0: the index now has only a generic `mcp__*` line; it does
-  // not name a server, so this loop is intentionally empty until a concrete
-  // server line comes back. The old whitelist of 'playwright-mcp' was wrong:
-  // 0.2.1 exposes sidebar browser tools as `browser_*`, not that namespace.
+test('every promised mcp server is exposed by an enabled row', () => {
   const promised = new Set([...indexText.matchAll(/mcp__([A-Za-z0-9_-]+)__\*/g)].map(m => m[1]))
   for (const server of promised) {
     assert.equal(mcpServers.get(server), true, `index promises mcp__${server}__* but its lean.patch.yml row is disabled or absent`)
@@ -82,72 +42,9 @@ test('no dead or renamed name survives in the index', () => {
   }
 })
 
-test('cordis entry names match the 0.2.1 registrations', () => {
-  assert.match(indexText, /cordis_inspect_list/)
-  assert.match(indexText, /cordis_inspect_query/)
+test('cordis entry names match the alpha.1 registration', () => {
+  assert.match(indexText, /cordis_inspect\b/)
   assert.ok(!/cordis_inspect_\*/.test(indexText), 'wildcard hides the real names; name them explicitly')
-})
-
-test('promised non-mcp names are declared in lean.patch.yml or covered by a verified registrar', () => {
-  // Only the name side of each index line ("names — description"): prose after
-  // the em dash is not a promise, so it never enters the candidate set. MCP
-  // tokens are removed whole — their splitting debris (persist__, …) is not a
-  // name; the server-level check lives in its own test above.
-  const nameSide = UNLOCKABLE_INDEX.map(line => line.split('—')[0]).join('\n').replace(/mcp__\S*/g, ' ')
-  const promised = new Set([...nameSide.matchAll(/\b([a-z_][a-z0-9_]{3,})\b/g)].map(m => m[1]))
-  const declared = new Set()
-  for (const row of presetRows) {
-    for (const value of Object.values(row.config ?? {})) {
-      if (Array.isArray(value)) for (const name of value) if (typeof name === 'string') declared.add(name)
-    }
-  }
-  // lean.patch.yml tool rows whose package registers the promised names; the
-  // row must exist and be enabled (checked here), the names it covers are not
-  // spelled in the row's config, so they join the covered set below.
-  const rowNames = {
-    'ralph': 'tool-ralph',
-    'web_search': 'tool-web',
-    'web_fetch': 'tool-web',
-    'create_goal': 'tool-goal',
-    'get_goal': 'tool-goal',
-    'update_goal': 'tool-goal',
-    'skill_search': 'skill-search',
-    'skill_load': 'skill-search',
-    'rule_search': 'rule-search',
-    // 2026-10-30: str_replace_editor left bootstrapTools, so it is no longer a
-    // declared list member; it stays mounted by the bootstrap-filesystem group
-    // and is now gateway-eligible (reachable on demand). The index line still
-    // promises it, so the row must exist and stay enabled.
-    'str_replace_editor': 'str-replace-editor',
-    'subagent_fork': 'tool-subagent-fork',
-    'cordis_inspect_list': 'tool-cordis',
-    'cordis_inspect_query': 'tool-cordis',
-    'workflow': 'tool-workflow',
-    'present': 'present',
-  }
-  for (const [tool, rowId] of Object.entries(rowNames)) {
-    const row = presetRows.find(candidate => candidate.id === rowId)
-    assert.ok(row, `row ${rowId} missing from lean.patch.yml`)
-    assert.notEqual(row.disabled, true, `${tool} promised by the index but ${rowId} is disabled`)
-  }
-  const covered = new Set([...Object.keys(rowNames), ...HOST_LAYER_TOOLS.flatMap(entry => entry.tools ?? [])])
-  const coveredByPrefix = HOST_LAYER_TOOLS.filter(entry => entry.prefix !== undefined).map(entry => entry.prefix)
-  for (const candidate of promised) {
-    if (declared.has(candidate) || covered.has(candidate)) continue
-    if (coveredByPrefix.some(prefix => candidate.startsWith(prefix))) continue
-    if (candidate.startsWith('mcp__')) continue // server assertions live in their own test
-    // A DSH tool name either carries an underscore family prefix or is one of
-    // the known bare names; anything else on the name side is prose.
-    const isToolShaped = candidate.includes('_') || ['ralph', 'present', 'workflow', 'batch'].includes(candidate)
-    if (!isToolShaped) continue
-    assert.fail(`index promises unknown tool "${candidate}": register it, declare it in lean.patch.yml, or add it to HOST_LAYER_TOOLS with its registrar`)
-  }
-})
-
-test('host whitelist entries name their registrar', () => {
-  for (const entry of HOST_LAYER_TOOLS) {
-    assert.ok(entry.registrar.includes('/') || entry.registrar.includes('('), `whitelist entry ${entry.tools?.[0] ?? entry.prefix} lacks a concrete registrar`)
-  }
 })
 
 test('tool_gateway names itself and the resident/subagent sets stay aligned', async () => {
@@ -165,8 +62,8 @@ test('tool_gateway names itself and the resident/subagent sets stay aligned', as
   const child = bootstrap.config.subagentResidentTools
   assert.deepEqual(
     [...child].sort(),
-    bootstrap.config.residentTools.filter(name => name !== 'subagent' && name !== 'exit_plan_mode').sort(),
-    'subagentResidentTools must be residentTools minus subagent/exit_plan_mode',
+    bootstrap.config.residentTools.filter(name => name !== 'subagent' && name !== 'exit_plan_mode' && name !== 'ask_user_question').sort(),
+    'subagentResidentTools must be residentTools minus subagent/exit_plan_mode/ask_user_question',
   )
   assert.deepEqual([...bootstrap.config.subagentCompactionTools].sort(), [...child].sort())
 })
@@ -195,7 +92,7 @@ const profileDisabledServers = async () => {
   const dir = process.env.DSH_PROFILE_DIR ?? join(homedir(), '.dsh', 'profiles', 'desktop')
   const file = join(dir, 'cordis.patch.yml')
   if (!existsSync(file)) return []
-  const rows = runtimeRequire('js-yaml').load(await readFile(file, 'utf8'), { schema: entryListSchema })
+  const rows = await loadEntryYaml(file)
   const flatten = entries => entries.flatMap(entry => [
     entry,
     ...flatten(Array.isArray(entry?.config) ? entry.config : []),
@@ -207,23 +104,12 @@ const profileDisabledServers = async () => {
     .filter(server => typeof server === 'string')
 }
 
-test('the playwright bundle targets the MCP server this composition enables', async () => {
+test('the gateway family index targets the enabled Playwright MCP server', async () => {
   const row = presetRows.find(entry => entry.id === 'mcp-playwright')
   assert.ok(row, 'the mcp-playwright row must exist')
   assert.notEqual(row.disabled, true, 'the browser capability must stay enabled')
   const server = row.config.serverName
-  // 0.2.2-rc.2 disabled the browser-use playwright-mcp provider, so a bundle
-  // naming that namespace expands to nothing and the model sees "No tools match".
-  assert.equal(TOOL_BUNDLES.playwright.every(name => name.startsWith(`mcp__${server}__`)), true,
-    `bundle names must stay under mcp__${server}__`)
-  const disabledServers = [
-    ...presetRows.filter(entry => entry.name === '@deepseek-ai/dsh-mcp-client' && entry.disabled === true)
-      .map(entry => entry.config.serverName),
-    ...(await profileDisabledServers()),
-  ]
-  for (const name of TOOL_BUNDLES.playwright) {
-    for (const off of disabledServers) assert.ok(!name.startsWith(`mcp__${off}__`), `${name} targets a disabled MCP server`)
-  }
+  assert.match(indexText, new RegExp(`mcp__${server}__\\*`))
 })
 
 test('the gateway family index never advertises a disabled MCP server', async () => {
