@@ -30,8 +30,9 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261208-parallel'
 import { bashRuleGuardReason } from './bash-rule-guard.mjs?release=20261208-redteam-fix'
+import { compactBrowserSnapshotText, isBrowserSnapshotTool } from './browser-compact.mjs?release=20261209-audit'
 import { findClosestSnippetFromFile, quickSyntaxCheck } from './edit-recovery.mjs?release=20261208-ergo'
-export { bashRuleGuardReason, findClosestSnippetFromFile, quickSyntaxCheck }
+export { bashRuleGuardReason, compactBrowserSnapshotText, findClosestSnippetFromFile, quickSyntaxCheck }
 
 export const name = 'lean-tool-call-normalizer'
 export const inject = []
@@ -475,6 +476,7 @@ export function apply(ctx, config = {}) {
   const maxBashInlineBytes = positiveCap(config?.maxBashInlineBytes)
   const maxWebFetchInlineBytes = positiveCap(config?.maxWebFetchInlineBytes)
   const maxMcpInlineBytes = positiveCap(config?.maxMcpInlineBytes)
+  const compactBrowserSnapshots = config?.compactBrowserSnapshots !== false
   const inlineLimitFor = (exec) => {
     const toolName = exec?.name
     if (toolName === 'bash') return { limit: maxBashInlineBytes, prefix: 'dsh-bash-out' }
@@ -636,11 +638,27 @@ export function apply(ctx, config = {}) {
       return decision
     }
 
+    let workingContent = baseContent
+    let browserCompacted = false
+    if (compactBrowserSnapshots && !Object.hasOwn(decision, 'value') && isBrowserSnapshotTool(exec?.name, exec?.arguments)) {
+      workingContent = baseContent.map(block => {
+        if (block?.type === 'text' && typeof block.text === 'string') {
+          const res = compactBrowserSnapshotText(block.text)
+          if (res.compacted) {
+            browserCompacted = true
+            return { ...block, text: res.text }
+          }
+        }
+        return block
+      })
+    }
+
     const { limit: postLimit, prefix: postPrefix } = inlineLimitFor(exec)
     if (postLimit > 0 && !Object.hasOwn(decision, 'value')) {
-      const { blocks, truncated } = truncateContentBlocks(baseContent, postLimit, postPrefix)
+      const { blocks, truncated } = truncateContentBlocks(workingContent, postLimit, postPrefix)
       if (truncated) return { ...decision, content: blocks }
     }
+    if (browserCompacted) return { ...decision, content: workingContent }
 
     if (postWriteSyntaxCheck && WRITE_SYNTAX_TOOLS.has(exec?.name) && !Object.hasOwn(decision, 'value')) {
       const rawPath = exec?.arguments?.file_path

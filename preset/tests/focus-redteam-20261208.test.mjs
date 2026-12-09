@@ -16,11 +16,11 @@ import {
   RECENT_COMMANDS_OPEN,
   USER_REQ_CLOSE,
   USER_REQ_OPEN,
-} from '../compaction-file-ledger-entry-20261208-final.mjs'
-import { apply as applyFocusGuard } from '../focus-drift-guard-entry-20261208-final.mjs'
+} from '../compaction-file-ledger-entry-20261209-audit.mjs'
+import { apply as applyFocusGuard } from '../focus-drift-guard-entry-20261209-audit.mjs'
 import { renderDynamicPluginIndex } from '../skill-search.mjs'
 import { capEffortLevel, isReadOnlySubagentTask } from '../subagent-model-router-entry-20261208-focus.mjs'
-import { apply as applyNormalizer, formatInvalidToolArgsNotice } from '../tool-call-normalizer-entry-20261208-final.mjs'
+import { apply as applyNormalizer, formatInvalidToolArgsNotice } from '../tool-call-normalizer-entry-20261209-audit.mjs'
 import { loadEntryYaml } from './entry-schema.mjs'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
@@ -244,7 +244,7 @@ test('redteam lean.patch.yml 20261208-focus wiring & resident grep/glob alignmen
   }
 
   const focus = plugins.find(r => r.id === 'focus-drift-guard')
-  assert.equal(focus.name, '@local/dsh-agent-preset-lean/focus-drift-guard-entry-20261208-final.mjs')
+  assert.equal(focus.name, '@local/dsh-agent-preset-lean/focus-drift-guard-entry-20261209-audit.mjs')
   assert.equal(focus.config.overthinkChars, 3000)
   assert.equal(focus.config.goalAnchorInterval, 20)
   assert.equal(focus.config.maxPerTurn, 3)
@@ -260,7 +260,7 @@ test('redteam lean.patch.yml 20261208-focus wiring & resident grep/glob alignmen
   assert.equal(todoAnchor.config.closeoutGate, true)
 
   const ledger = plugins.find(r => r.id === 'compaction-file-ledger')
-  assert.equal(ledger.name, '@local/dsh-agent-preset-lean/compaction-file-ledger-entry-20261208-final.mjs')
+  assert.equal(ledger.name, '@local/dsh-agent-preset-lean/compaction-file-ledger-entry-20261209-audit.mjs')
   assert.equal(ledger.config.maxChars, 4800)
 
   // R4: dead observation-contract row removed & lean.patch.yml stays lean (< 450 lines)

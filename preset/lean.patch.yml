@@ -48,26 +48,33 @@
               subagentCompactionTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, tool_gateway, skill_load, send_message, web_fetch]
               keptContextSources: ['tool-environment:current']
 
-          # 隐藏工具统一网关：search 内联参数签名 + 批量 describe(names[]) + 顶层/批次双向并发 + 有状态家族互斥。
+          # 隐藏工具统一网关：search 内联参数签名 + 批量 describe(names[]) + 顶层/批次双向并发 + 有状态家族互斥 + 大整数保真。
           - id: tool-gateway
-            name: '@local/dsh-agent-preset-lean/tool-gateway-entry-20261208-final.mjs'
+            name: '@local/dsh-agent-preset-lean/tool-gateway-entry-20261209-audit.mjs'
 
-          # 统一执行管道：参数归一化 + 规则硬守卫 + 入口端有界输出截断落盘 + edit 失配上下文 + 写后语法快检 + 安全重复 read 折叠 + INVALID_TOOL_ARGUMENTS 有界自愈。
+          # 统一执行管道：参数归一化 + 规则硬守卫 + 入口端有界输出截断落盘 + 浏览器紧凑观测投影 + edit 失配上下文 + 写后语法快检 + 安全重复 read 折叠 + INVALID_TOOL_ARGUMENTS 有界自愈。
           - id: tool-call-normalizer
-            name: '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261208-final.mjs'
+            name: '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261209-audit.mjs'
             config:
               guardPipefailHead: true
               guardUnrequestedGitWrite: true
               postWriteSyntaxCheck: true
               dedupeRecentReads: true
+              compactBrowserSnapshots: true
               maxInvalidArgsRetries: 2
               maxBashInlineBytes: 12288
               maxWebFetchInlineBytes: 16384
               maxMcpInlineBytes: 16384
 
+          # 流式推理/正文死循环熔断器（仅限本预设 Agent 请求作用域 + 实时切断复读流 + 有界自愈，MIT 移植自 MiniMax Code）。
+          - id: reply-loop-guard
+            name: '@local/dsh-agent-preset-lean/reply-loop-guard-entry-20261209-audit.mjs'
+            config:
+              maxRetriesPerStep: 1
+
           # 运行期防发散熔断器与定期目标回锚（接入 R1 notice-bus 单步仲裁）。
           - id: focus-drift-guard
-            name: '@local/dsh-agent-preset-lean/focus-drift-guard-entry-20261208-final.mjs'
+            name: '@local/dsh-agent-preset-lean/focus-drift-guard-entry-20261209-audit.mjs'
             config:
               overthinkChars: 3000
               overthinkStreak: 2
@@ -242,11 +249,12 @@
             disabled: true
 
           - id: skill-search
-            name: '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261208-parallel.mjs'
+            name: '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261209-audit.mjs'
             config:
               injectCapabilityManifest: true
               restoreSlashGesture: true
               skillIntentNudge: true
+              usageStorePath: '~/.dsh/state/lean-skill-usage.json'
 
           - id: rule-search
             name: '@local/dsh-agent-preset-lean/rules-hybrid-entry-20261208-parallel.mjs'
@@ -318,7 +326,7 @@
                   minWindowTokens: 250000
 
               - id: todo-anchor
-                name: '@local/dsh-agent-preset-lean/todo-anchor-entry-20261208-final.mjs'
+                name: '@local/dsh-agent-preset-lean/todo-anchor-entry-20261209-audit.mjs'
                 config:
                   staleSteps: 18
                   subagentStaleSteps: 30
@@ -330,7 +338,7 @@
                   closeoutGate: true
 
               - id: compaction-file-ledger
-                name: '@local/dsh-agent-preset-lean/compaction-file-ledger-entry-20261208-final.mjs'
+                name: '@local/dsh-agent-preset-lean/compaction-file-ledger-entry-20261209-audit.mjs'
                 config:
                   maxFiles: 40
                   maxChars: 4800
@@ -442,10 +450,10 @@
             config:
               serverName: playwright-persist
               transport: stdio
-              command: npx
-              args: ['-y', '@playwright/mcp@0.0.86']
+              command: /Users/USER/.dsh/bin/node-current/node
+              args:
+                - /Users/USER/.dsh/vendor/playwright-mcp/node_modules/@playwright/mcp/cli.js
               env:
-                npm_config_cache: /Users/USER/.codex/.cache/npm-playwright-mcp
                 PATH: /Users/USER/.dsh/bin/node-current:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
               failOnStartupError: false
               toolCallTimeoutMs: 120000
@@ -476,7 +484,9 @@
               failOnStartupError: false
               toolCallTimeoutMs: 120000
 
+          # 按需加载：通过 ~/.dsh/bin/rea-mcp on|off|status 切换（默认 off，省 ~100-164MB 常驻内存）
           - id: mcp-rea
+            disabled: true
             name: '@deepseek-ai/dsh-mcp-client'
             config:
               serverName: rea

@@ -382,7 +382,7 @@ test('opt11: live lean.patch.yml mounts all opt11 entries and configurations cle
   assert.ok(![...bootstrap.config.bootstrapTools, ...bootstrap.config.residentTools, ...bootstrap.config.subagentResidentTools].includes('skill_search'))
 
   const skillRow = plugins.find(r => r.id === 'skill-search')
-  assert.equal(skillRow.name, '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261208-parallel.mjs')
+  assert.equal(skillRow.name, '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261209-audit.mjs')
   assert.equal(skillRow.config.injectCapabilityManifest, true)
   assert.equal(skillRow.config.restoreSlashGesture, true)
   assert.equal(skillRow.config.skillIntentNudge, true)
@@ -394,7 +394,7 @@ test('opt11: live lean.patch.yml mounts all opt11 entries and configurations cle
   assert.equal(ruleRow.config.inlineProjectRulesMaxBytes, 8192)
 
   const normRow = plugins.find(r => r.id === 'tool-call-normalizer')
-  assert.equal(normRow.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261208-final.mjs')
+  assert.equal(normRow.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261209-audit.mjs')
   assert.equal(normRow.config.guardPipefailHead, true)
   assert.equal(normRow.config.guardUnrequestedGitWrite, true)
   assert.equal(normRow.config.postWriteSyntaxCheck, true)
@@ -405,5 +405,5 @@ test('opt11: live lean.patch.yml mounts all opt11 entries and configurations cle
   assert.equal(normRow.config.maxMcpInlineBytes, 16384)
 
   const gwRow = plugins.find(r => r.id === 'tool-gateway')
-  assert.equal(gwRow.name, '@local/dsh-agent-preset-lean/tool-gateway-entry-20261208-final.mjs')
+  assert.equal(gwRow.name, '@local/dsh-agent-preset-lean/tool-gateway-entry-20261209-audit.mjs')
 })

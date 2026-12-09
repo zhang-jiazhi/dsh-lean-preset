@@ -628,6 +628,20 @@ const missingRequiredProperties = (schema, input) => {
 }
 
 /**
+ * Parse JSON while preserving integer literals outside JS safe-integer range as
+ * their exact source digits (MiniMax 2026-10-26 fix: prevents silent IEEE-754
+ * rounding of 18-digit / snowflake IDs when emitted unquoted).
+ */
+const UNSAFE_INT_RE = /^-?\d+$/
+export const parseJsonPreservingUnsafeIntegers = (raw) => JSON.parse(raw, (_key, value, context) => {
+  if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+    const src = context?.source
+    if (typeof src === 'string' && UNSAFE_INT_RE.test(src)) return src
+  }
+  return value
+})
+
+/**
  * A model sometimes serializes `input` twice and hands over a JSON string.
  * Parsing it is lossless and turns a wasted round into a working call; a
  * string that is not a JSON object still fails the normal validation.
@@ -635,7 +649,7 @@ const missingRequiredProperties = (schema, input) => {
 const normalizeInput = (input) => {
   if (typeof input !== 'string') return input
   try {
-    const parsed = JSON.parse(input)
+    const parsed = parseJsonPreservingUnsafeIntegers(input)
     return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : input
   } catch {
     return input
@@ -692,7 +706,7 @@ const definition = (ctx) => ({
     'present (tables/charts/cards); document_* (document_render/document_convert/document_recalculate); cordis_* (cordis_inspect); workflow_*; goal tools (create_goal/get_goal/update_goal); jobs (job_output/job_list/job_kill — background jobs auto-push output on completion; only call job_output if output was too large to inline);',
     'dev_* (plugin development); enter_worktree / exit_worktree; cua (desktop GUI automation); batch (aggregate visible tool results); ralph;',
     'skill_search (skill_load is resident — call directly); rule_load / rule_search; load_workspace_dependencies.',
-    'REA (v7): 274 tools behind the live mcp__rea__ catalog — start from open_binary on a local path, then inspect_* / list_* on that target. Engine names (ida_*/idb_*/ghidra_*) are no longer top-level tools; do not guess them. Large status results are summarized with a complete result reference; full_output=true bypasses that summary.',
+    'Optional REA (v7, enabled on demand via `rea-mcp on` — check <available-capabilities> first): start from open_binary on a local path, then inspect_* / list_* on that target. Engine names (ida_*/idb_*/ghidra_*) are no longer top-level tools; do not guess them. Large status results are summarized with a complete result reference; full_output=true bypasses that summary.',
   ].join('\n'),
   parameters: {
     type: 'object',

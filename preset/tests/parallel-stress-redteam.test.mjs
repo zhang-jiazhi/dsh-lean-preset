@@ -4,9 +4,9 @@ import { test } from 'node:test'
 import { isReadOnlyBashArgs, isReadOnlyBashCommand } from '../bash-readonly-check.mjs'
 import { apply as applyMultiEdit } from '../multi-edit-entry-20261208-ergo.mjs'
 import { apply as applyRules } from '../rules-hybrid-entry-20261208-parallel.mjs'
-import { apply as applySkills } from '../skills-on-demand-entry-20261208-parallel.mjs'
+import { apply as applySkills } from '../skills-on-demand-entry-20261209-audit.mjs'
 import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261208-parallel.mjs'
-import { apply as applyGateway } from '../tool-gateway-entry-20261208-final.mjs'
+import { apply as applyGateway } from '../tool-gateway-entry-20261209-audit.mjs'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))

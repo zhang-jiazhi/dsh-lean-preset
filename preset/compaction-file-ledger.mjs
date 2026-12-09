@@ -110,6 +110,8 @@ export const OPEN_TODOS_OPEN = '<open-todos>'
 export const OPEN_TODOS_CLOSE = '</open-todos>'
 export const RECENT_COMMANDS_OPEN = '<recent-commands>'
 export const RECENT_COMMANDS_CLOSE = '</recent-commands>'
+export const SESSION_RETRIEVAL_OPEN = '<session-retrieval>'
+export const SESSION_RETRIEVAL_CLOSE = '</session-retrieval>'
 
 const MAX_USER_FOLLOWUPS = 4
 const MAX_ORIGINAL_REQ_CHARS = 480
@@ -406,10 +408,23 @@ export function ledgerText(ledger, options) {
     const cmdBlock = renderBlock(RECENT_COMMANDS_OPEN, RECENT_COMMANDS_CLOSE, cmdLines, MAX_COMMANDS, cmdBudget)
     if (cmdBlock.length > 0) {
       parts.push(cmdBlock)
+      used += cmdBlock.length + 2
     }
   }
 
   if (parts.length === 0) return ''
+
+  // 5) On-demand pre-compaction retrieval pointer (MiniMax §3.5: +18pt on long-horizon recall).
+  // Only emitted when the ledger already has state and remaining headroom comfortably fits it.
+  const rawSessionId = typeof options.sessionId === 'string' ? options.sessionId.trim() : ''
+  const safeSessionId = rawSessionId.replace(/<\/?[a-z][^>]*>/gi, '').replace(/[\r\n`]/g, '').slice(0, 96)
+  if (safeSessionId.length > 0) {
+    const hint = `${SESSION_RETRIEVAL_OPEN}\nEarlier user/assistant dialogue in session \`${safeSessionId}\` can be retrieved via \`tool_gateway\`: call \`search_history({"sessionId":"${safeSessionId}","query":"<keywords>"})\` to get \`seq\`, then \`history_context({"sessionId":"${safeSessionId}","seq":<n>})\` (tool outputs are not indexed; inspect code via \`read\`/\`grep\` on the files above).\n${SESSION_RETRIEVAL_CLOSE}`
+    if (used + hint.length + 2 <= budget) {
+      parts.push(hint)
+    }
+  }
+
   return [intro, ...parts].join('\n\n')
 }
 
@@ -802,6 +817,7 @@ export function apply(ctx, config = {}) {
         const text = ledgerText(ledgerFor(session), {
           maxFiles,
           maxChars: ledgerAllowance(regionTokens(input), summaryTokens(result.summary), options),
+          sessionId: typeof session.id === 'string' ? session.id : session.header?.id,
         })
         if (text.length === 0) return result
         // `summary` is what the checkpoint commits; `rawOutput` stays the model's

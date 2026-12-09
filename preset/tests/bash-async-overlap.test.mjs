@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { apply as wrapShell } from '../shell-space-normalizer-020.mjs'
-import { apply as normalize } from '../tool-call-normalizer-entry-20261208-final.mjs'
+import { apply as normalize } from '../tool-call-normalizer-entry-20261209-audit.mjs'
 import { composableTools, mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
 const toolCall = (id, name, args) => ({ type: 'tool-call', id, name, arguments: JSON.stringify(args) })

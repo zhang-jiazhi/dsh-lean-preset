@@ -16,22 +16,45 @@ export const runtimeRoot = process.env.DSH_TEST_RUNTIME_ROOT
   ?? DESKTOP_RUNTIME_ROOT
 const profileResolve = createRequire(join(runtimeRoot, 'package.json')).resolve
 export const runtimeRequire = createRequire(profileResolve('@deepseek-ai/dsh-session'))
+let lastMountedSessionData
+let fallbackSessionDataPromise
+let cachedSessionCompat
+
 export const runtime = async name => {
   const mod = await import(pathToFileURL(runtimeRequire.resolve(name)).href)
   // 0.2.3-alpha.4 split Session/SessionStore out of @deepseek-ai/dsh-session into
   // @deepseek-ai/dsh-session-store and @deepseek-ai/dsh-session-data. Merge and
   // provide Session.create / Session.fromRestore shims so tests stay compatible across alpha.1..alpha.4.
   if (name === '@deepseek-ai/dsh-session' && mod.Session === undefined && mod.default === undefined) {
+    if (cachedSessionCompat) return cachedSessionCompat
     try {
       const store = await import(pathToFileURL(runtimeRequire.resolve('@deepseek-ai/dsh-session-store')).href)
       const dataMod = await import(pathToFileURL(runtimeRequire.resolve('@deepseek-ai/dsh-session-data')).href)
+      const cordisMod = await import(pathToFileURL(runtimeRequire.resolve('@deepseek-ai/cordis')).href)
+      if (!fallbackSessionDataPromise) {
+        fallbackSessionDataPromise = (async () => {
+          const fallbackCtx = new cordisMod.Context()
+          const svc = new dataMod.SessionDataService(fallbackCtx)
+          if (typeof store.default === 'function' || (store.default && typeof store.default === 'object')) {
+            await fallbackCtx.plugin(store.default, {})
+          }
+          await new Promise(resolve => setImmediate(resolve))
+          return svc
+        })()
+      }
+      const fallbackSessionData = await fallbackSessionDataPromise
+      const resolveSessionData = (explicit) => {
+        if (explicit && typeof explicit.getState === 'function') return explicit
+        if (lastMountedSessionData && !lastMountedSessionData.expired) return lastMountedSessionData
+        return fallbackSessionData
+      }
       const BaseSession = store.Session
       const Session = typeof BaseSession?.create === 'function'
         ? BaseSession
         : new Proxy(BaseSession, {
           get(target, prop, receiver) {
             if (prop === 'create') {
-              return (id, seedEvents, headerArg, inheritedEventCount) => {
+              return (id, seedEvents, headerArg, inheritedEventCount, sessionDataOverride) => {
                 const isLegacyMeta = !Array.isArray(seedEvents) && seedEvents !== undefined && headerArg === undefined && typeof seedEvents === 'object'
                 const events = Array.isArray(seedEvents) ? [...seedEvents] : []
                 const header = headerArg !== undefined
@@ -41,21 +64,25 @@ export const runtime = async name => {
                 if (header?.isSeeded === true && typeof dataMod.appendInheritedSeedMarker === 'function') {
                   dataMod.appendInheritedSeedMarker(log)
                 }
-                const data = new dataMod.ArraySessionData(log)
+                const data = new dataMod.ArraySessionData(log, resolveSessionData(sessionDataOverride))
                 return target.fromData(data, { mode: 'live' })
               }
             }
             if (prop === 'fromRestore') {
-              return (id, events, header, inheritedEventCount = 0, mode = 'live') => {
+              return (id, events, header, inheritedEventCount = 0, mode = 'live', sessionDataOverride) => {
                 const resolvedHeader = header ?? { id, version: mod.SESSION_FORMAT_VERSION, createdAt: Date.now() }
-                const data = new dataMod.ArraySessionData({ header: resolvedHeader, inheritedEventCount, events: [...events] })
+                const data = new dataMod.ArraySessionData(
+                  { header: resolvedHeader, inheritedEventCount, events: [...events] },
+                  resolveSessionData(sessionDataOverride),
+                )
                 return target.fromData(data, { mode: mode === 'detached' ? 'live' : (mode ?? 'live') })
               }
             }
             return Reflect.get(target, prop, receiver)
           },
         })
-      return { ...mod, ...store, Session }
+      cachedSessionCompat = { ...mod, ...store, Session }
+      return cachedSessionCompat
     } catch { /* older runtime without dsh-session-store */ }
   }
   return mod
@@ -67,10 +94,19 @@ export async function mountToolsTestDependencies(ctx, beforePrepare) {
   // The production adapter imports SDK exports through loader.import. This
   // in-memory loader resolves from the SAME Session tree as every real service.
   if (ctx.get('loader') === undefined) ctx.provide('loader', { import: runtime })
-  // 0.2.3-alpha.4 requires `sessionData` before `agentLoop` activates.
+  // 0.2.3-alpha.4 requires `sessionData` before `dsh-session-projection` / `agentLoop` activates.
   try {
     const persisted = await runtime('@deepseek-ai/dsh-session-data-persisted')
-    if (typeof persisted.default === 'function') await ctx.plugin(persisted.default, {})
+    if (typeof persisted.default === 'function' && ctx.get('sessionData') === undefined) {
+      await ctx.plugin(persisted.default, {})
+      const svc = ctx.get('sessionData')
+      if (svc) {
+        lastMountedSessionData = svc
+        ctx.effect(() => () => {
+          if (lastMountedSessionData === svc) lastMountedSessionData = undefined
+        })
+      }
+    }
   } catch { /* older runtime without dsh-session-data-persisted */ }
   for (const name of ['dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', native]) {
     const module = await runtime(`@deepseek-ai/${name}`)

@@ -514,6 +514,10 @@ test('a native automatic pre-step sees the policy written through the real Cordi
   }
   class Meter extends Service { constructor(context) { super(context, 'tokenMeter') } }
   class Sessions extends Service { constructor(context) { super(context, 'sessions') } }
+  try {
+    const { SessionDataService } = await runtime('@deepseek-ai/dsh-session-data')
+    await ctx.plugin({ name: 'policy-native-session-data', apply(context) { new SessionDataService(context) } })
+  } catch { /* older runtime without dsh-session-data */ }
   await ctx.plugin({ name: 'policy-native-dependencies', apply(context) { new Llm(context); new Meter(context); new Sessions(context) } })
   // alpha.1 BasicCompactionEngine also injects sessionProjections and calls register().
   const { default: SessionProjections } = await runtime('@deepseek-ai/dsh-session-projection')
@@ -665,7 +669,7 @@ test('effectivePressureFor fails closed on route mismatch, post-anchor rewrites,
 
 test('real TokenMeter + real Session: reasoning inflation skips premature compaction until real tokens cross 400k', async () => {
   const { Context, Service } = await runtime('@deepseek-ai/cordis')
-  const { Session, SESSION_FORMAT_VERSION } = await runtime('@deepseek-ai/dsh-session')
+  const { Session, SESSION_FORMAT_VERSION, default: SessionStorePlugin } = await runtime('@deepseek-ai/dsh-session')
   const { default: SessionProjections } = await runtime('@deepseek-ai/dsh-session-projection')
   const { default: TokenMeter } = await runtime('@deepseek-ai/dsh-token-meter')
   const { BasicCompactionEngine } = await runtime('@deepseek-ai/dsh-compaction-basic')
@@ -677,10 +681,20 @@ test('real TokenMeter + real Session: reasoning inflation skips premature compac
     imageRequestPricing() { return undefined }
     fileRequestText() { return undefined }
   }
-  class Sessions extends Service { constructor(context) { super(context, 'sessions') } }
-  await ctx.plugin({ name: 'real-meter-deps', apply(context) { new Llm(context); new Sessions(context) } })
+  let localSessionData
+  try {
+    const { SessionDataService } = await runtime('@deepseek-ai/dsh-session-data')
+    await ctx.plugin({ name: 'real-meter-session-data', apply(context) { localSessionData = new SessionDataService(context) } })
+  } catch { /* older runtime without dsh-session-data */ }
+  await ctx.plugin({ name: 'real-meter-deps', apply(context) { new Llm(context) } })
+  if (SessionStorePlugin) await ctx.plugin(SessionStorePlugin, {})
+  else {
+    class Sessions extends Service { constructor(context) { super(context, 'sessions') } }
+    await ctx.plugin({ name: 'real-meter-sessions-fallback', apply(context) { new Sessions(context) } })
+  }
   await ctx.plugin(SessionProjections, {})
   await ctx.plugin(TokenMeter, {})
+  await new Promise(resolve => setImmediate(resolve))
 
   let nativeCalls = 0
   class Engine extends BasicCompactionEngine {
@@ -696,7 +710,7 @@ test('real TokenMeter + real Session: reasoning inflation skips premature compac
     createdAt: Date.now(),
     isSeeded: false,
     agentPreset: 'lean',
-  })
+  }, 0, localSessionData)
   const header = { config: { provider: 'mistral-vibe', model: 'deepseek-v4.1-flash', maxTokens: 32_000 } }
   session.append('request/header', { header, reason: 'initial' })
   session.append('turn/start', { turn: 1 })

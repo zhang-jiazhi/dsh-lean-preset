@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { apply as applyLedger, MODIFIED_OPEN, pathsOfCall, READ_OPEN } from '../compaction-file-ledger-entry-20261208-final.mjs'
+import { apply as applyLedger, MODIFIED_OPEN, pathsOfCall, READ_OPEN } from '../compaction-file-ledger-entry-20261209-audit.mjs'
 import { apply as applyMultiEdit, enforceWriteSandbox } from '../multi-edit-entry-20261208-ergo.mjs'
 import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261208-parallel.mjs'
-import { apply as applyNormalizer, bashRuleGuardReason, truncateToolOutput } from '../tool-call-normalizer-entry-20261208-final.mjs'
+import { apply as applyNormalizer, bashRuleGuardReason, truncateToolOutput } from '../tool-call-normalizer-entry-20261209-audit.mjs'
 import { runtime } from './runtime-helper.mjs'
 
 test('redteam P0-1: multi_edit enforces bound env, read-only & workspace-write (incl. symlink escape), size cap, intent & observed', async t => {

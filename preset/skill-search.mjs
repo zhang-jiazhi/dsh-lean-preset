@@ -14,6 +14,10 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { isFailedCompaction, ownSessionEvents } from './compaction-epoch.mjs?release=20260924-failed-compaction'
 import { isGatewayEligible } from './gateway-policy.mjs?release=20261106-fixes'
 import { prepareToolRegistry, toolRegistryView } from './tool-registry-compat.mjs'
@@ -34,8 +38,98 @@ const unavailable = () => ({ text: 'No skill named in the request is available. 
 const SKILL_GESTURE = /(^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g
 
 const CAPABILITY_KIND = 'plugin:lean-capabilities'
+const CAPABILITY_DELTA_KIND = 'plugin:lean-capability-delta'
 const NUDGE_KIND = 'plugin:lean-skill-nudge'
 const BOOST_GATE_KIND = 'plugin:lean-boost-gate'
+const USAGE_HALF_LIFE_DAYS = 30
+const USAGE_MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000
+const USAGE_MAX_TIMESTAMPS_PER_SKILL = 32
+const MAX_DELTA_NAMES = 8
+
+function expandStorePath(raw) {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed === '~') return homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) return join(homedir(), trimmed.slice(2))
+  return trimmed
+}
+
+/** 30-day exponential-decay usage score (MiniMax §3.4). */
+export function decayUsageScore(timestamps, nowMs = Date.now(), halfLifeDays = USAGE_HALF_LIFE_DAYS) {
+  if (!Array.isArray(timestamps) || timestamps.length === 0) return 0
+  const halfLifeMs = Math.max(1, halfLifeDays) * 24 * 60 * 60 * 1000
+  let total = 0
+  for (const ts of timestamps) {
+    if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) continue
+    const age = Math.max(0, nowMs - ts)
+    if (age > USAGE_MAX_AGE_MS) continue
+    total += 2 ** (-age / halfLifeMs)
+  }
+  return total
+}
+
+/** Load decayed skill usage scores from disk; fail-open to empty Map. */
+export function loadSkillUsageScores(storePath, nowMs = Date.now()) {
+  const scores = new Map()
+  const resolved = expandStorePath(storePath)
+  if (!resolved) return scores
+  try {
+    const raw = JSON.parse(readFileSync(resolved, 'utf8'))
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return scores
+    for (const [skillName, list] of Object.entries(raw)) {
+      const score = decayUsageScore(list, nowMs)
+      if (score > 0) scores.set(skillName, score)
+    }
+  } catch { /* fail open */ }
+  return scores
+}
+
+/** Atomically record one skill invocation timestamp; fail-open on IO errors. */
+export function recordSkillUsage(storePath, skillName, nowMs = Date.now()) {
+  const resolved = expandStorePath(storePath)
+  if (!resolved || typeof skillName !== 'string' || skillName.length === 0) return
+  try {
+    let data = {}
+    try {
+      const parsed = JSON.parse(readFileSync(resolved, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed
+    } catch { /* fresh file */ }
+    const cutoff = nowMs - USAGE_MAX_AGE_MS
+    const prev = Array.isArray(data[skillName]) ? data[skillName].filter(t => typeof t === 'number' && Number.isFinite(t) && t >= cutoff) : []
+    prev.push(nowMs)
+    data[skillName] = prev.slice(-USAGE_MAX_TIMESTAMPS_PER_SKILL)
+    mkdirSync(dirname(resolved), { recursive: true })
+    const tmp = `${resolved}.tmp-${process.pid}-${randomUUID()}`
+    writeFileSync(tmp, JSON.stringify(data), 'utf8')
+    renameSync(tmp, resolved)
+  } catch { /* fail open */ }
+}
+
+const usageWriteQueues = new Map()
+/** Non-blocking async twin used on the live tool path so skill_load never stalls the event loop. */
+export function recordSkillUsageAsync(storePath, skillName, nowMs = Date.now()) {
+  const resolved = expandStorePath(storePath)
+  if (!resolved || typeof skillName !== 'string' || skillName.length === 0) return Promise.resolve()
+  const prev = usageWriteQueues.get(resolved) ?? Promise.resolve()
+  const next = prev.then(async () => {
+    let data = {}
+    try {
+      const parsed = JSON.parse(await readFile(resolved, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed
+    } catch { /* fresh file */ }
+    const cutoff = nowMs - USAGE_MAX_AGE_MS
+    const list = Array.isArray(data[skillName]) ? data[skillName].filter(t => typeof t === 'number' && Number.isFinite(t) && t >= cutoff) : []
+    list.push(nowMs)
+    data[skillName] = list.slice(-USAGE_MAX_TIMESTAMPS_PER_SKILL)
+    await mkdir(dirname(resolved), { recursive: true })
+    const tmp = `${resolved}.tmp-${process.pid}-${randomUUID()}`
+    await writeFile(tmp, JSON.stringify(data), 'utf8')
+    await rename(tmp, resolved)
+  }).catch(() => { /* fail open */ })
+  usageWriteQueues.set(resolved, next)
+  return next
+}
 const DELEGATION_TOOLS = new Set(['subagent', 'subagent_fork', 'workflow', 'spawn_teammate'])
 const BOOST_NO_DELEGATE = /(?:不要|不需要|无需|禁止|先别|别用?|勿).{0,10}(?:子代理|委派|团队|多代理|红队|复核)|单\s*(?:agent|代理)|(?:no|without|don['’]t|do not)\s+(?:subagents?|delegat\w*|red[- ]?team)/i
 const BOOST_GATE_MIN_TOOL_CALLS = 4
@@ -74,6 +168,9 @@ function observeSkill(versions, event) {
 function freshManifestState() {
   return {
     manifestDigest: null,
+    frozenSkillNames: null,
+    frozenGatewayUnits: null,
+    pendingSnapshot: null,
     nudgedDomains: new Set(),
     activeTurnSkills: new Set(),
     compactedReinjectSkills: new Set(),
@@ -109,6 +206,16 @@ function acceptManifest(state, message) {
   const source = message?.source
   if (source?.kind === CAPABILITY_KIND && source.form === 'notice' && typeof source.capabilities?.digest === 'string') {
     state.manifestDigest = source.capabilities.digest
+    if (state.pendingSnapshot && state.pendingSnapshot.messageId === message.id) {
+      state.frozenSkillNames = state.pendingSnapshot.skills
+      state.frozenGatewayUnits = state.pendingSnapshot.gatewayUnits
+      state.pendingSnapshot = null
+    }
+  }
+  if (source?.kind === CAPABILITY_DELTA_KIND && state.pendingSnapshot && state.pendingSnapshot.messageId === message.id) {
+    state.frozenSkillNames = state.pendingSnapshot.skills
+    state.frozenGatewayUnits = state.pendingSnapshot.gatewayUnits
+    state.pendingSnapshot = null
   }
   if (source?.kind === NUDGE_KIND && typeof source.domain === 'string') {
     state.nudgedDomains.add(source.domain)
@@ -139,6 +246,9 @@ function observeManifest(state, event) {
   if (event.type === 'compaction/end') {
     if (isFailedCompaction(event)) return
     state.manifestDigest = null
+    state.frozenSkillNames = null
+    state.frozenGatewayUnits = null
+    state.pendingSnapshot = null
     state.nudgedDomains.clear()
     // Preserve active in-turn workflow skills (e.g. /boost) across mid-turn compaction.
     for (const skillName of state.activeTurnSkills) state.compactedReinjectSkills.add(skillName)
@@ -207,29 +317,45 @@ const BUCKET_ORDER = ['排障与工程规范', '逆向与安全', '文档与浏�
  * as bare names loses whole buckets, and the result then says how many were left
  * out so `skill_search` stays the recovery path.
  */
-export function renderCompactSkillCatalog(skills, maxChars = DEFAULT_MAX_SKILL_MANIFEST_CHARS) {
+export function renderCompactSkillCatalog(skills, maxChars = DEFAULT_MAX_SKILL_MANIFEST_CHARS, usageScores = undefined) {
   const usable = skills.filter(skill => allowsModel(skill, true))
   if (usable.length === 0) return ''
+  const scoreOf = (skillName) => {
+    if (!usageScores) return 0
+    const raw = usageScores instanceof Map ? usageScores.get(skillName) : usageScores[skillName]
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0
+  }
+  const hasUsage = usable.some(s => scoreOf(s.name) > 0)
   const groups = new Map()
   for (const skill of usable) {
     const bucket = classifySkillBucket(skill)
     if (!groups.has(bucket)) groups.set(bucket, [])
     groups.get(bucket).push(skill)
   }
-  for (const list of groups.values()) list.sort((a, b) => a.name.localeCompare(b.name))
+  for (const list of groups.values()) {
+    list.sort((a, b) => {
+      if (hasUsage) {
+        const diff = scoreOf(b.name) - scoreOf(a.name)
+        if (Math.abs(diff) > 1e-9) return diff
+      }
+      return a.name.localeCompare(b.name)
+    })
+  }
 
   const orderedBuckets = [
     ...BUCKET_ORDER.filter(b => groups.has(b)),
     ...[...groups.keys()].filter(b => !BUCKET_ORDER.includes(b)).sort(),
   ]
 
-  // Try rich mode (name + concise trigger), then progressively compact noisy large buckets (dingtalk/wb) to bare names if over budget.
+  // Try rich mode (name + concise trigger), then usage-prioritized descriptions
+  // (keep descriptions for recently-used skills, compact unused skills to bare
+  // names), then progressively compact noisy large buckets if still over budget.
   const renderWith = (descLenFor) => {
     const lines = []
     for (const bucket of orderedBuckets) {
       const list = groups.get(bucket)
-      const len = descLenFor(bucket, list.length)
       const items = list.map(s => {
+        const len = descLenFor(bucket, list.length, s)
         if (len <= 0) return `\`${s.name}\``
         const d = shortDesc(s.description, len)
         return d ? `\`${s.name}\`(${d})` : `\`${s.name}\``
@@ -242,6 +368,9 @@ export function renderCompactSkillCatalog(skills, maxChars = DEFAULT_MAX_SKILL_M
   const joinLines = lines => lines.map(lineText).join('\n')
 
   let lines = renderWith((bucket, count) => (bucket === '钉钉 DWS' && count > 6 ? 12 : bucket === 'WorkBuddy 专家' && count > 6 ? 14 : 24))
+  if (hasUsage && joinLines(lines).length > maxChars) {
+    lines = renderWith((_bucket, _count, skill) => (scoreOf(skill.name) > 0 ? 22 : 0))
+  }
   if (joinLines(lines).length > maxChars) {
     lines = renderWith((bucket) => (bucket === '钉钉 DWS' || bucket === 'WorkBuddy 专家' ? 0 : 16))
   }
@@ -345,19 +474,16 @@ const TEAM_TOOLS = new Set([
   'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
 ])
 
-/** Build live plugin/MCP family index from currently hidden gateway-eligible tools. */
-export function renderDynamicPluginIndex(ctx, agent, maxChars = DEFAULT_MAX_PLUGIN_MANIFEST_CHARS, residentNames = DEFAULT_RESIDENT_TOOLS) {
+/** Collect currently hidden gateway-eligible tool names (sorted). */
+export function collectGatewayToolNames(ctx, agent, residentNames = DEFAULT_RESIDENT_TOOLS) {
   let registrations
   try {
-    registrations = toolRegistryView(ctx.tools, agent)?.registrations
+    registrations = toolRegistryView(ctx?.tools, agent)?.registrations
   } catch {
-    return ''
+    return []
   }
-  if (!(registrations instanceof Map)) return ''
+  if (!(registrations instanceof Map)) return []
 
-  // Step 1's agent/pre-step can run BEFORE tool-bootstrap's first tools.resolve()
-  // marks gateway-eligible definitions. When nothing is marked yet, fall back to
-  // the complement of the resident + Team tool set.
   let anyMarked = false
   for (const [, reg] of registrations) {
     if (reg?.when === undefined && isGatewayEligible(reg?.definition, agent)) {
@@ -366,18 +492,36 @@ export function renderDynamicPluginIndex(ctx, agent, maxChars = DEFAULT_MAX_PLUG
     }
   }
   const residentSet = residentNames instanceof Set ? residentNames : new Set(residentNames ?? DEFAULT_RESIDENT_TOOLS)
-
   const gatewayTools = []
   for (const [toolName, reg] of registrations) {
     if (toolName === 'tool_gateway' || TEAM_TOOLS.has(toolName)) continue
     if (reg?.when !== undefined) continue
-    // Resident wins over eligibility: see DEFAULT_RESIDENT_TOOLS.
     if (residentSet.has(toolName)) continue
     if (anyMarked && !isGatewayEligible(reg?.definition, agent)) continue
     gatewayTools.push(toolName)
   }
-  if (gatewayTools.length === 0) return ''
   gatewayTools.sort()
+  return gatewayTools
+}
+
+/** Collapse MCP server tools to `mcp__<server>*` units while keeping standalone gateway tool names. */
+function summarizeGatewayUnits(toolNames) {
+  const units = new Set()
+  for (const toolName of toolNames) {
+    if (toolName.startsWith('mcp__')) {
+      const server = toolName.split('__')[1] || 'unknown'
+      units.add(`mcp__${server}*`)
+    } else {
+      units.add(toolName)
+    }
+  }
+  return units
+}
+
+/** Build live plugin/MCP family index from currently hidden gateway-eligible tools. */
+export function renderDynamicPluginIndex(ctx, agent, maxChars = DEFAULT_MAX_PLUGIN_MANIFEST_CHARS, residentNames = DEFAULT_RESIDENT_TOOLS) {
+  const gatewayTools = collectGatewayToolNames(ctx, agent, residentNames)
+  if (gatewayTools.length === 0) return ''
 
   const mcpServers = new Map()
   const knownBuckets = new Map()
@@ -507,6 +651,9 @@ export function apply(ctx, config = {}) {
   const maxPluginManifestChars = Number.isSafeInteger(config?.maxPluginManifestChars) && config.maxPluginManifestChars > 200
     ? config.maxPluginManifestChars
     : DEFAULT_MAX_PLUGIN_MANIFEST_CHARS
+  const usageStorePath = typeof config?.usageStorePath === 'string' && config.usageStorePath.trim().length > 0
+    ? config.usageStorePath.trim()
+    : undefined
 
   const isSubagent = agent => (agent?.session?.header?.delegationDepth ?? 0) > 0
 
@@ -625,7 +772,8 @@ export function apply(ctx, config = {}) {
           // A timeout/fault in one provider is not evidence that its skills are
           // absent. Retry at the next request boundary instead of persisting a
           // partial, misleading once-per-session manifest.
-          const skillBlock = catalog.complete ? renderCompactSkillCatalog(catalog.skills, maxSkillManifestChars) : ''
+          const usageScores = usageStorePath ? loadSkillUsageScores(usageStorePath) : undefined
+          const skillBlock = catalog.complete ? renderCompactSkillCatalog(catalog.skills, maxSkillManifestChars, usageScores) : ''
           const pluginBlock = catalog.complete ? renderDynamicPluginIndex(ctx, agent, maxPluginManifestChars) : ''
           const sections = []
           if (skillBlock) {
@@ -645,8 +793,9 @@ export function apply(ctx, config = {}) {
           if (sections.length > 0) {
             const text = `【LEAN 动态能力清单】本会话已激活以下实时技能与插件能力：\n\n${sections.join('\n\n')}`
             const digest = contentDigest(text)
+            const messageId = `lean-capabilities-${randomUUID()}`
             added.push({
-              id: `lean-capabilities-${randomUUID()}`,
+              id: messageId,
               role: 'user',
               content: [{ type: 'text', text }],
               source: {
@@ -657,10 +806,73 @@ export function apply(ctx, config = {}) {
               },
             })
             effManifest.manifestDigest = digest
+            if (catalog.complete) {
+              mstate.pendingSnapshot = {
+                messageId,
+                skills: new Set(catalog.skills.filter(s => allowsModel(s, true)).map(s => s.name)),
+                gatewayUnits: summarizeGatewayUnits(collectGatewayToolNames(ctx, agent)),
+              }
+            }
           }
         } catch (error) {
           if (signal?.aborted) throw error
           ctx.logger?.warn?.(`${name}: capability manifest generation failed: ${error?.message ?? error}`)
+        }
+      } else if (injectCapabilityManifest && step === 1 && effManifest.manifestDigest !== null
+        && mstate.frozenSkillNames instanceof Set && !isSubagent(agent)) {
+        // 1b. Compaction-window freeze (MiniMax §3.2 / §3.4): never mutate the earlier
+        //     manifest prefix when skills or MCP/gateway tools change mid-window;
+        //     append a compact trailing delta notice and advance frozen sets ONLY
+        //     upon durable `user/message` commit.
+        try {
+          await ensureRegistry()
+          const catalog = await getCatalog()
+          if (catalog.complete) {
+            const currentSkills = new Set(catalog.skills.filter(s => allowsModel(s, true)).map(s => s.name))
+            const currentGatewayUnits = summarizeGatewayUnits(collectGatewayToolNames(ctx, agent))
+            const prevGateway = mstate.frozenGatewayUnits instanceof Set ? mstate.frozenGatewayUnits : new Set()
+            const addedItems = [
+              ...[...currentSkills].filter(n => !mstate.frozenSkillNames.has(n)),
+              ...[...currentGatewayUnits].filter(u => !prevGateway.has(u)),
+            ].sort()
+            const removedItems = [
+              ...[...mstate.frozenSkillNames].filter(n => !currentSkills.has(n)),
+              ...[...prevGateway].filter(u => !currentGatewayUnits.has(u)),
+            ].sort()
+            if (addedItems.length > 0 || removedItems.length > 0) {
+              const parts = []
+              if (addedItems.length > 0) {
+                const shown = addedItems.slice(0, MAX_DELTA_NAMES).map(n => `\`${n}\``).join('、')
+                parts.push(`新增：${shown}${addedItems.length > MAX_DELTA_NAMES ? ` 等 ${addedItems.length} 项` : ''}`)
+              }
+              if (removedItems.length > 0) {
+                const shown = removedItems.slice(0, MAX_DELTA_NAMES).map(n => `\`${n}\``).join('、')
+                parts.push(`移除：${shown}${removedItems.length > MAX_DELTA_NAMES ? ` 等 ${removedItems.length} 项` : ''}`)
+              }
+              const messageId = `lean-capability-delta-${randomUUID()}`
+              mstate.pendingSnapshot = {
+                messageId,
+                skills: currentSkills,
+                gatewayUnits: currentGatewayUnits,
+              }
+              added.push({
+                id: messageId,
+                role: 'user',
+                content: [{
+                  type: 'text',
+                  text: `<capability-delta>\n本压缩窗口内能力目录已热更新（前置清单保持冻结以保 KV 缓存）：${parts.join('；')}。新增技能直调 \`skill_load\`，新增工具经 \`tool_gateway\` 调用。\n</capability-delta>`,
+                }],
+                source: {
+                  kind: CAPABILITY_DELTA_KIND,
+                  form: 'notice',
+                  summary: '窗口内技能与工具热更新尾注',
+                },
+              })
+            }
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error
+          ctx.logger?.warn?.(`${name}: capability delta check failed: ${error?.message ?? error}`)
         }
       }
 
@@ -677,6 +889,7 @@ export function apply(ctx, config = {}) {
             const digest = contentDigest(text)
             if (versions.get(skillName) === digest) continue
             versions.set(skillName, digest)
+            if (usageStorePath) void recordSkillUsageAsync(usageStorePath, skillName)
             added.push({
               id: `skill-gesture-${skillName}-${randomUUID()}`,
               role: 'user',
@@ -950,6 +1163,7 @@ export function apply(ctx, config = {}) {
           item.source.form === 'instructions' && item.source.name === skillName)
         const replaced = queued && typeof agent.inbox.replace === 'function' && agent.inbox.replace(queued.id, message)
         if (!replaced) agent.inject(message)
+        if (usageStorePath) void recordSkillUsageAsync(usageStorePath, skillName)
         return { text: `Skill "${skillName}" loaded; use the applicable workflow and continue the original task.` }
       } catch (error) {
         const known = skillFailureText(error, args.name)

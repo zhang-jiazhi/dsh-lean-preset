@@ -40,6 +40,10 @@ const { stripTypeScriptTypes } = nodeModule as typeof nodeModule & {
 const DEFAULT_TIMEOUT_MS = 120_000
 /** Upper bound accepted from the model, matching the released Node runtime's cap. */
 const MAX_TIMEOUT_MS = 600_000
+/** Maximum bytes assembled by auto-paging `read` inside batch (MiniMax PTC 8 MiB budget). */
+const BATCH_READ_FULL_MAX_BYTES = 8 * 1024 * 1024
+/** Maximum follow-up pages fetched by auto-paging `read` (168 * 50KB > 8 MiB host page cap). */
+const BATCH_READ_MAX_PAGES = 168
 
 /** Stable cordis plugin name. */
 export const name = 'lean-batch'
@@ -153,13 +157,13 @@ const DESCRIPTION = [
   '',
   'Calling tools: use the EXACT names and argument schemas in YOUR OWN catalog, e.g. `tools.bash({ command, description })`; for hyphenated MCP names use bracket notation: `tools["mcp__playwright-mcp__browser_navigate"]({ url: "http://localhost/" })`. When several similar MCP servers are visible, call the one selected for this task; do not substitute another provider. Arguments must be lossless JSON (strings, numbers, booleans, arrays, plain objects): pass code as a string, never a function. Only visible tools exist on `tools`; invoke hidden tools via `tools.tool_gateway({ action: "call", name, input })`. Do not enumerate `Object.keys(tools)` or run capability probes. Await state-changing calls sequentially.',
   '',
-  'Output: `return` a JSON value and/or `console.log(...)`. A failed tool call throws `ToolCallError` (`err.toolName`); catch and retry it inside the program. When one batch already returns the requested aggregate, return it directly; do not add outer recomputation or verification calls unless the task asks for them. Large fan-outs (e.g. dozens of browser calls) should set `timeoutMs` explicitly.',
+  'Output: `return` a JSON value and/or `console.log(...)`. Failed calls throw `ToolCallError` (`err.toolName`); `safeTools.<name>(args)` returns `{ ok, value | error }` without throwing. When one batch already returns the requested aggregate, return it directly; do not add outer recomputation or verification calls unless the task asks for them. Large fan-outs (e.g. dozens of browser calls) should set `timeoutMs` explicitly.',
   '',
   'RETURN VALUES are structured tool values, NOT the rendered text of direct calls. Use these contracts without probing:',
   '  `bash`  → `{ kind: "foreground", stdout: { text, truncated }, stderr: { text }, exitCode, timedOut }`: use `r.stdout.text.trim()` and check `exitCode`. (`kind: "background" | "promoted"` returns a `jobId` instead.)',
-  '  `glob`  → `{ root, paths }`: `r.paths`. `pattern: "/*.md"` = top level of `path` only, `"*.md"` = recursive basename match.',
-  '  `read`  → `{ path, offset, lines: [{ number, text }], totalLines }`: text is `r.lines.map(l => l.text).join("\\n")` (NOT a string).',
-  '  `grep`  → `{ matches: [{ path, lineNumber, line }] }`: count with `r.matches.length`.',
+  '  `glob`  → `{ root, paths, incomplete? }`: `r.paths`. `pattern: "/*.md"` = top level of `path` only, `"*.md"` = recursive basename match.',
+  '  `read`  → `{ path, offset, lines: [{ number, text }], totalLines }`: `r.lines.map(l => l.text).join("\\n")` (auto-pages to 8MiB).',
+  '  `grep`  → `{ matches: [{ path, lineNumber, line }], incomplete? }`: count with `r.matches.length`.',
   '  MCP tools → `{ content: [...], structuredContent? }`: text is `r.content.filter(b => b.type === "text").map(b => b.text).join("\\n")`. Browser text may wrap the value in Markdown (`### Result` …); extract markers with an unanchored regex such as `/TOTAL=(\\d+)/` rather than `JSON.parse` on the whole text.',
   '  Other non-MCP tools (e.g. `cordis_inspect_query`) → the canonical object itself, often `r.data` or `r.structuredContent`; do not assume a `{ content }` envelope. If a property is undefined, inspect `r` with `console.log(Object.keys(r))` inside the program instead of guessing.',
   'For an undocumented value, inspect the first real result INSIDE this program and reuse it; never spend a separate call on shape discovery.',
@@ -256,9 +260,9 @@ function resolveTimeout(requested: unknown): number {
  * @returns program text with bracket notation.
  */
 function bracketHyphenatedNames(code: string): string {
-  return code.replace(/(^|[^\w$.])tools\.([A-Za-z_$][\w$]*(?:-[\w$]+)+)/g, (match, lead: string, member: string) => (
+  return code.replace(/(^|[^\w$.])(tools|safeTools)\.([A-Za-z_$][\w$]*(?:-[\w$]+)+)/g, (match, lead: string, holder: string, member: string) => (
     // Only MCP-style `server__tool` names; `tools.x-1` stays arithmetic.
-    member.includes('__') ? `${lead}tools[${JSON.stringify(member)}]` : match
+    member.includes('__') ? `${lead}${holder}[${JSON.stringify(member)}]` : match
   ))
 }
 
@@ -309,7 +313,7 @@ const ARGUMENT_FIXER = '((raw) => { const fix = (v) => typeof v === "function" ?
  * function-body 模式的前置修正。`tools` 是函数体作用域里的普通绑定，可写。
  * 保留在程序第一行，用户代码的堆栈行号不变。
  */
-const ARGUMENT_PRELUDE = `tools = ${ARGUMENT_FIXER}(tools); `
+const ARGUMENT_PRELUDE = `tools = ${ARGUMENT_FIXER}(tools); if (typeof safeTools !== "undefined") safeTools = ${ARGUMENT_FIXER}(safeTools); `
 
 /**
  * REPL 模式的前置修正。
@@ -321,7 +325,7 @@ const ARGUMENT_PRELUDE = `tools = ${ARGUMENT_FIXER}(tools); `
  * 既绕开只读赋值，又保持顶层末表达式作为完成值的语义（不包 IIFE，避免
  * 末表达式值被函数返回值吞掉）。
  */
-const ARGUMENT_PRELUDE_REPL = `Object.defineProperty(globalThis, "tools", { configurable: true, value: ${ARGUMENT_FIXER}(globalThis.tools) }); `
+const ARGUMENT_PRELUDE_REPL = `Object.defineProperty(globalThis, "tools", { configurable: true, value: ${ARGUMENT_FIXER}(globalThis.tools) }); if (globalThis.safeTools) Object.defineProperty(globalThis, "safeTools", { configurable: true, value: ${ARGUMENT_FIXER}(globalThis.safeTools) }); `
 
 /** 宿主运行时使用的程序格式。 */
 export type ProgramFormat = 'function-body' | 'repl'
@@ -656,23 +660,138 @@ export function apply(ctx: BatchContext): void {
             throw error
           }
           if (result.value === undefined) return null
-          return restore === undefined ? result.value : restore(result.value)
+          let finalValue: unknown = restore === undefined ? result.value : restore(result.value)
+
+          // High-cap full-file auto-paging for `read` inside batch (MiniMax PTC §3.3 / 2026-10-28):
+          // when the program calls `read({ file_path })` without explicit offset/limit and the
+          // host truncated the page, continue paging transparently up to 8 MiB inside the host
+          // while keeping every page inside the standard permission/audit pipeline.
+          if (
+            toolName === 'read'
+            && logged !== null && typeof logged === 'object' && !Array.isArray(logged)
+            && (logged as Record<string, unknown>).offset === undefined
+            && (logged as Record<string, unknown>).limit === undefined
+            && finalValue !== null && typeof finalValue === 'object'
+          ) {
+            const page = finalValue as {
+              path?: unknown
+              offset?: unknown
+              lines?: Array<{ number?: number; text?: string }>
+              totalLines?: unknown
+            }
+            if (Array.isArray(page.lines) && typeof page.totalLines === 'number' && page.lines.length > 0) {
+              const allLines = [...page.lines]
+              let byteTotal = 0
+              for (const line of allLines) byteTotal += Buffer.byteLength(String(line?.text ?? ''), 'utf8') + 1
+              let lastNum = typeof allLines[allLines.length - 1]?.number === 'number'
+                ? (allLines[allLines.length - 1].number as number)
+                : allLines.length
+              let truncatedByCap = false
+              let extraPages = 0
+              while (lastNum < page.totalLines && extraPages < BATCH_READ_MAX_PAGES && !innerSignal.aborted) {
+                if (byteTotal >= BATCH_READ_FULL_MAX_BYTES) {
+                  truncatedByCap = true
+                  break
+                }
+                extraPages += 1
+                dispatched += 1
+                const nextOffset = lastNum + 1
+                const pageArgs = { ...(logged as Record<string, unknown>), offset: nextOffset }
+                const pageCallId = `${String(exec.callId)}:batch:${String(dispatched)}`
+                session?.append?.('tool/ptc-dispatch-start', {
+                  rootCallId: exec.rootCallId,
+                  parentCallId: exec.callId,
+                  subCallId: pageCallId,
+                  name: 'read',
+                  arguments: pageArgs,
+                })
+                const nextBatch = await ctx.tools.execute({
+                  calls: [{ id: pageCallId, name: 'read', arguments: JSON.stringify(pageArgs) }],
+                  ...(exec.agent === undefined ? {} : { agent: exec.agent }),
+                  signal: innerSignal,
+                })
+                for (const context of nextBatch?.additionalContexts ?? []) exec.deferContext?.(context)
+                if (nextBatch?.concluded === true) exec.concludeTurn?.()
+                const nextResult = nextBatch?.results?.[0]?.result
+                if (nextResult !== undefined) {
+                  session?.append?.('tool/ptc-dispatch', {
+                    rootCallId: exec.rootCallId,
+                    parentCallId: exec.callId,
+                    subCallId: pageCallId,
+                    name: 'read',
+                    arguments: pageArgs,
+                    isError: nextResult.isError === true,
+                    ...(nextResult.content === undefined ? {} : { content: nextResult.content }),
+                  })
+                }
+                if (!nextResult || nextResult.isError || nextResult.value === null || typeof nextResult.value !== 'object') break
+                const nextLines = (nextResult.value as { lines?: Array<{ number?: number; text?: string }> }).lines
+                if (!Array.isArray(nextLines) || nextLines.length === 0) break
+                let pageBytes = 0
+                for (const line of nextLines) pageBytes += Buffer.byteLength(String(line?.text ?? ''), 'utf8') + 1
+                if (byteTotal + pageBytes > BATCH_READ_FULL_MAX_BYTES) {
+                  truncatedByCap = true
+                  break
+                }
+                allLines.push(...nextLines)
+                byteTotal += pageBytes
+                const nextLast = typeof nextLines[nextLines.length - 1]?.number === 'number'
+                  ? (nextLines[nextLines.length - 1].number as number)
+                  : lastNum + nextLines.length
+                if (nextLast <= lastNum) break
+                lastNum = nextLast
+              }
+              if (allLines.length > page.lines.length || truncatedByCap) {
+                finalValue = {
+                  ...(page as Record<string, unknown>),
+                  lines: allLines,
+                  ...(truncatedByCap ? { truncated: true } : {}),
+                }
+              }
+            }
+          }
+
+          return finalValue
         }
       }
 
       const callable = Object.keys(functions)
       addSuffixAliases(functions, registered)
 
+      // Non-throwing structured twin (`safeTools.<name>(args)`) so one failed call in a
+      // parallel fan-out returns `{ ok: false, toolName, error }` instead of aborting siblings.
+      const safeFunctions: Record<string, (rawArgs: unknown) => Promise<unknown>> = Object.create(null)
+      for (const [fnName, fn] of Object.entries(functions)) {
+        safeFunctions[fnName] = async (rawArgs: unknown): Promise<unknown> => {
+          try {
+            return { ok: true, value: await fn(rawArgs) }
+          } catch (err) {
+            const e = err as { toolName?: string; message?: string } | undefined
+            return {
+              ok: false,
+              toolName: typeof e?.toolName === 'string' ? e.toolName : fnName,
+              error: typeof e?.message === 'string' ? e.message : String(err),
+            }
+          }
+        }
+      }
+
       const cwd = exec.agent?.session?.header?.cwd
       let result: RunResultLike
       try {
         result = await runtime.run(runtime.resolve({
           program: normalizeProgram(args.code, programFormat),
-          bindings: [{
-            global: 'tools',
-            functions,
-            errorClass: { name: 'ToolCallError', memberNameProperty: 'toolName' },
-          }],
+          bindings: [
+            {
+              global: 'tools',
+              functions,
+              errorClass: { name: 'ToolCallError', memberNameProperty: 'toolName' },
+            },
+            {
+              global: 'safeTools',
+              functions: safeFunctions,
+            },
+          ],
           signal: exec.signal,
           ...(cwd === undefined ? {} : { cwd }),
           timeoutMs: resolveTimeout(args.timeoutMs),
