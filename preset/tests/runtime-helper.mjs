@@ -161,9 +161,11 @@ export async function registerConditional(tools, definition, when, agent) {
 
 export async function mountAgentLoopTestHarness(ctx) {
   const { default: AgentLoop } = await runtime('@deepseek-ai/dsh-agent-loop')
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   return {
-    create: (id, options = {}, meta = {}) => ctx.agentLoop.create(id, options, meta),
+    create: async (id, options = {}, meta = {}) => (
+      await ctx.agents.create({ sessionId: id, agentOptions: options, meta })
+    ).agent,
     claim: (agent, target, turn) => agent.inbox.claim(target, turn),
   }
 }

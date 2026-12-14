@@ -720,6 +720,17 @@ test('20261208-closeout: turn-stopping gate nudges once on open todos after real
   f.emit(bg, 'job/settled', { jobId: 'bash-bg-1' })
   assert.equal((await runStop(bg)).length, 1, 'once job settles, closeout gate fires normally')
 
+  const orphan = f.session()
+  f.write(orphan, TODOS)
+  f.emit(orphan, 'job/registered', { jobId: 'old-job' })
+  f.emit(orphan, 'turn/start', { turn: 2 })
+  f.emit(orphan, 'assistant/message', { content: [{ type: 'tool-call', name: 'edit' }] })
+  const jobs = [{ id: 'old-job', status: 'stopping' }]
+  const live = { id: orphan.id, ctx: { get: key => key === 'jobs' ? { list(id) { assert.equal(id, orphan.id); return jobs } } : undefined } }
+  assert.equal((await runStop(orphan, live)).length, 0)
+  jobs.pop()
+  assert.equal((await runStop(orphan, live)).length, 1, 'a lost settlement cannot permanently suppress closeout')
+
   // 5) Subagent or already-queued nextStep -> silent
   const sub = f.session()
   sub.header = { origin: 'subagent', delegationDepth: 1 }

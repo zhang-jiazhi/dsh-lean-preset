@@ -50,9 +50,31 @@ const meta = message => message.source.rules
 const fullFixture = (t, content = numberedSample, services = {}, config = {}) =>
   fixture(t, content, services, { mode: 'full', inlineProjectRulesMaxBytes: 8192, ...config })
 let nextSession = 0
+const remoteFixture = async (t, services, initialCwd = '/remote/project') => {
+  const base = await fullFixture(t, numberedSample, services)
+  return { ...base, createAgent: base.agent, agent: base.agent(sessionAt(initialCwd)) }
+}
 const sessionAt = cwd => {
   const id = `hybrid-cwd-${++nextSession}`
   return Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: Date.now(), isSeeded: false, cwd })
+}
+const versionedRemoteFs = (rules, counters = {}, fail = () => false, versioned = true) => {
+  const directories = new Set(['/workspace/repo', '/workspace/repo/.git', '/workspace/repo/a', '/workspace/repo/b'])
+  const bump = key => { counters[key] = (counters[key] ?? 0) + 1 }
+  return {
+    resolve: async target => { bump('resolve'); return target },
+    stat: async target => {
+      bump('stat')
+      if (fail(target)) throw Object.assign(new Error(`remote FS denied ${target}`), { code: 'FS_SANDBOX_DENIED' })
+      if (directories.has(target)) return { type: 'directory', ...(versioned ? { version: `dir:${target}` } : {}) }
+      if (Object.hasOwn(rules, target)) {
+        const content = rules[target]
+        return { type: 'file', size: Buffer.byteLength(content), ...(versioned ? { version: `rule:${content}` } : {}) }
+      }
+      return undefined
+    },
+    readBytes: async target => { bump('readBytes'); return Buffer.from(rules[target] ?? '') },
+  }
 }
 /** Fake official-FS service: resolve/stat mirror the local filesystem, reads stay replaceable. */
 const fakeFs = (read = async target => new Uint8Array(await readFile(target))) => ({
@@ -606,6 +628,8 @@ test('production AgentLoop sends core on request one and only the selected topic
     const names = [...testBootstrapConfig.bootstrapTools]
     const available = new Set([...names, ...testBootstrapConfig.residentTools, ...testBootstrapConfig.compactionTools, 'unrelated_tool'])
     available.delete('rule_load')
+    // 0.3.0-alpha.1 reserves `run_code` exclusively for PtcToolRegistry.
+    available.delete('run_code')
     for (const name of available) ctx.tools.register({
       name, description: name,
       parameters: { type: 'object', properties: {}, additionalProperties: false },
@@ -624,8 +648,8 @@ test('production AgentLoop sends core on request one and only the selected topic
     const second = textOf(requests[1].messages)
     assert.match(first, /CORE_V1/)
     assert.doesNotMatch(first, /CODING_BODY_V1|DEBUG_BODY_V1/)
-    // 非 Team 会话下 send_message 仍受 team gate 过滤，即使它在 residentTools 名单内。
-    const expectedFirstTools = names.filter(name => name !== 'send_message').sort()
+    // 非 Team 会话下 send_message 仍受 team gate 过滤；0.3.0-alpha.1 保留名 run_code 仅由 PtcToolRegistry 注册。
+    const expectedFirstTools = names.filter(name => name !== 'send_message' && name !== 'run_code').sort()
     assert.deepEqual(requests[0].tools.map(tool => tool.name).sort(), expectedFirstTools)
     assert.match(second, /CODING_BODY_V1/)
     assert.doesNotMatch(second, /DEBUG_BODY_V1/)
@@ -762,6 +786,527 @@ test('an empty first step injects nothing and spends no source read', async t =>
   assert.match(textOf(continuation.messages), /CODING_BODY_V2/)
 })
 
+test('project receipts are isolated across execution hosts sharing a path and version', async t => {
+  let host = 'left'
+  const services = {
+    workingDirectory: { host: () => ({ id: host, cwd: '/project' }) },
+    execHosts: { handle: id => id },
+    loader: { import: async () => ({ ExecHostFiles: class {
+      files(id) {
+        return {
+          resolve: async file => file,
+          stat: async file => file === '/project/AGENTS.md' ? { type: 'file', size: 16, version: '1' } : undefined,
+          readBytes: async () => Buffer.from(`HOST_RULE_${id}`),
+        }
+      }
+    } }) },
+  }
+  const f = await fullFixture(t, sample, services)
+  const agent = f.agent()
+  for (host of ['left', 'right', 'left']) {
+    const { messages } = await f.pre(agent)
+    assert.ok(textOf(messages).includes(`HOST_RULE_${host}`), host)
+    f.commit(agent, messages)
+    assert.deepEqual((await f.pre(agent)).messages, [])
+  }
+})
+
+test('remote project filesystem failures do not block global rule delivery', async t => {
+  const services = {
+    workingDirectory: {
+      get: () => '/remote/project',
+      host: () => ({ id: 'unavailable-remote', cwd: '/remote/project' }),
+    },
+    execHosts: { handle() { throw new Error('remote host unavailable') } },
+    loader: { import: async () => ({ ExecHostFiles: class { files() { return {} } } }) },
+  }
+  const f = await remoteFixture(t, services)
+  const a = f.agent
+  const result = await f.pre(a)
+  assert.match(textOf(result.messages), /CORE_V1/)
+  assert.doesNotMatch(textOf(result.messages), /全局规则读取异常/)
+  assert.doesNotMatch(textOf(result.messages), /项目级规则文件/)
+  assert.equal(f.warnings.filter(warning => /project instruction discovery/.test(warning)).length, 1)
+  f.commit(a, result.messages)
+  assert.deepEqual((await f.pre(a, [])).messages, [])
+  assert.equal(f.warnings.filter(warning => /project instruction discovery/.test(warning)).length, 1)
+})
+
+test('an unreadable execution-host projection never falls through to local project files', async t => {
+  let localLookups = 0
+  const services = {
+    workingDirectory: {
+      get: () => '/remote/project',
+      host() { throw new Error('host projection unavailable') },
+    },
+    fs: {
+      resolve: async target => { localLookups += 1; return target },
+      stat: async target => {
+        if (target === '/remote/project' || target === '/remote/project/.git') return { type: 'directory' }
+        if (target === '/remote/project/AGENTS.md') return { type: 'file', size: 23 }
+        return undefined
+      },
+      readBytes: async () => Buffer.from('LOCAL_RULE_MUST_NOT_LEAK'),
+    },
+  }
+  const f = await remoteFixture(t, services)
+  const result = await f.pre(f.agent)
+  assert.match(textOf(result.messages), /CORE_V1/)
+  assert.doesNotMatch(textOf(result.messages), /LOCAL_RULE_MUST_NOT_LEAK/)
+  assert.equal(localLookups, 0)
+  assert.equal(f.warnings.length, 1)
+})
+
+test('a remote filesystem loader without ExecHostFiles retries and recovers', async t => {
+  let imports = 0
+  const remoteFs = {
+    resolve: async target => target,
+    stat: async target => {
+      if (target === '/remote/project' || target === '/remote/project/.git') return { type: 'directory', version: 'dir-v1' }
+      if (target === '/remote/project/AGENTS.md') return { type: 'file', size: 18, version: 'rule-v1' }
+      return undefined
+    },
+    readBytes: async () => Buffer.from('REMOTE_RULE_RECOVERED'),
+  }
+  const services = {
+    workingDirectory: {
+      get: () => '/remote/project',
+      host: () => ({ id: 'recovering-remote', cwd: '/remote/project' }),
+    },
+    execHosts: { handle: id => id },
+    loader: {
+      import: async () => {
+        imports += 1
+        return imports === 1 ? {} : { ExecHostFiles: class { files() { return remoteFs } } }
+      },
+    },
+  }
+  const f = await remoteFixture(t, services)
+  const first = await f.pre(f.agent)
+  assert.match(textOf(first.messages), /CORE_V1/)
+  assert.doesNotMatch(textOf(first.messages), /REMOTE_RULE_RECOVERED/)
+  f.commit(f.agent, first.messages)
+  assert.equal(f.warnings.length, 1)
+
+  const recovered = await f.pre(f.agent)
+  assert.match(textOf(recovered.messages), /REMOTE_RULE_RECOVERED/)
+  assert.equal(imports, 2, 'missing constructor export must not stay cached')
+  f.commit(f.agent, recovered.messages)
+  assert.deepEqual((await f.pre(f.agent, [])).messages, [])
+})
+
+test('remote project lookup cancellation still aborts the pre-step', async t => {
+  const controller = new AbortController()
+  const services = {
+    workingDirectory: {
+      get: () => '/remote/project',
+      host: () => ({ id: 'cancelled-remote', cwd: '/remote/project' }),
+    },
+    execHosts: {
+      handle() {
+        controller.abort()
+        throw new Error('remote lookup cancelled')
+      },
+    },
+    loader: { import: async () => ({ ExecHostFiles: class { files() { return {} } } }) },
+  }
+  const f = await remoteFixture(t, services)
+  const a = f.agent
+  await assert.rejects(f.pre(a, [], { signal: controller.signal }), /remote lookup cancelled/)
+  assert.deepEqual(f.warnings, [])
+})
+
+test('cancelling a pending remote filesystem import stops the pre-step', async t => {
+  const controller = new AbortController()
+  let markImportStarted
+  let resolveImport
+  const importStarted = new Promise(resolve => { markImportStarted = resolve })
+  const services = {
+    workingDirectory: { get: () => '/workspace/repo/a', host: () => ({ id: 'cancel-import', cwd: '/workspace/repo/a' }) },
+    execHosts: { handle: id => id },
+    loader: {
+      import: () => new Promise(resolve => {
+        resolveImport = resolve
+        markImportStarted()
+      }),
+    },
+  }
+  const f = await remoteFixture(t, services, '/workspace/repo/a')
+  const promise = f.pre(f.agent, undefined, { signal: controller.signal })
+  await importStarted
+  controller.abort(new Error('remote import aborted'))
+  await assert.rejects(promise, /remote import aborted/)
+  assert.deepEqual(f.warnings, [])
+  resolveImport({ ExecHostFiles: class { files() { throw new Error('must not run after cancellation') } } })
+})
+
+test('an unreadable local-or-remote host projection retires prior local rules', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'lean-host-projection-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await mkdir(join(dir, '.git'))
+  await writeFile(join(dir, 'AGENTS.md'), 'LOCAL_RULE_BEFORE_HOST_FAILURE')
+  let hostReadable = true
+  const services = {
+    workingDirectory: {
+      get: () => dir,
+      host() {
+        if (!hostReadable) throw new Error('host projection unavailable')
+        return undefined
+      },
+    },
+    fs: fakeFs(),
+  }
+  const f = await remoteFixture(t, services, dir)
+  const first = await f.pre(f.agent)
+  assert.match(textOf(first.messages), /LOCAL_RULE_BEFORE_HOST_FAILURE/)
+  f.commit(f.agent, first.messages)
+
+  hostReadable = false
+  const uncertain = await f.pre(f.agent)
+  assert.doesNotMatch(textOf(uncertain.messages), /LOCAL_RULE_BEFORE_HOST_FAILURE/)
+  assert.match(textOf(uncertain.messages), /已移除或不在当前作用域，先前约束不再适用/)
+  assert.equal(f.warnings.length, 1)
+})
+
+test('a remote host without cwd never probes the local filesystem', async t => {
+  let localLookups = 0
+  const services = {
+    workingDirectory: { get: () => '/workspace/repo/a', host: () => ({ id: 'missing-cwd' }) },
+    fs: {
+      resolve: async target => { localLookups += 1; return target },
+      stat: async () => undefined,
+      readBytes: async () => Buffer.from('LOCAL_FILE_SYSTEM_MUST_NOT_BE_USED'),
+    },
+    execHosts: { handle: id => id },
+    loader: { import: async () => ({ ExecHostFiles: class { files() { throw new Error('remote fs must not be constructed') } } }) },
+  }
+  const f = await remoteFixture(t, services, '/workspace/repo/a')
+  const result = await f.pre(f.agent)
+  assert.match(textOf(result.messages), /CORE_V1/)
+  assert.doesNotMatch(textOf(result.messages), /LOCAL_FILE_SYSTEM_MUST_NOT_BE_USED/)
+  assert.equal(localLookups, 0)
+  assert.equal(f.warnings.length, 1)
+})
+
+test('cwd changes and global rule edits deliver both project and global updates', async t => {
+  let cwd = '/workspace/repo/a'
+  const counters = {}
+  const remoteFs = versionedRemoteFs({
+    '/workspace/repo/a/AGENTS.md': 'PROJECT_RULE_A',
+    '/workspace/repo/b/AGENTS.md': 'PROJECT_RULE_B',
+  }, counters)
+  const services = {
+    workingDirectory: { get: () => cwd, host: () => ({ id: 'same-remote', cwd }) },
+    execHosts: { handle: id => id },
+    loader: { import: async () => ({ ExecHostFiles: class { files() { return remoteFs } } }) },
+  }
+  const f = await remoteFixture(t, services, cwd)
+  const first = await f.pre(f.agent)
+  assert.match(textOf(first.messages), /PROJECT_RULE_A/)
+  f.commit(f.agent, first.messages)
+
+  cwd = '/workspace/repo/b'
+  await f.set(numberedSample.replace('CORE_V1', 'CORE_V2'))
+  const changed = await f.pre(f.agent)
+  const text = textOf(changed.messages)
+  assert.match(text, /CORE_V2/)
+  assert.match(text, /PROJECT_RULE_B/)
+  assert.match(text, /\/workspace\/repo\/a\/AGENTS\.md 已移除或不在当前作用域，先前约束不再适用/)
+  f.commit(f.agent, changed.messages)
+  assert.deepEqual((await f.pre(f.agent, [])).messages, [])
+})
+
+test('a failed scan after cwd switch retires old rules and retries the new cwd', async t => {
+  let cwd = '/workspace/repo/a'
+  let denyB = false
+  const remoteFs = versionedRemoteFs({
+    '/workspace/repo/a/AGENTS.md': 'PROJECT_RULE_A',
+    '/workspace/repo/b/AGENTS.md': 'PROJECT_RULE_B',
+  }, {}, target => denyB && target === '/workspace/repo/b/AGENTS.md')
+  const services = {
+    workingDirectory: { get: () => cwd, host: () => ({ id: 'same-remote', cwd }) },
+    execHosts: { handle: id => id },
+    loader: { import: async () => ({ ExecHostFiles: class { files() { return remoteFs } } }) },
+  }
+  const f = await remoteFixture(t, services, cwd)
+  const first = await f.pre(f.agent)
+  assert.match(textOf(first.messages), /PROJECT_RULE_A/)
+  f.commit(f.agent, first.messages)
+
+  cwd = '/workspace/repo/b'
+  denyB = true
+  const failed = await f.pre(f.agent)
+  assert.match(textOf(failed.messages), /\/workspace\/repo\/a\/AGENTS\.md 已移除或不在当前作用域，先前约束不再适用/)
+  assert.doesNotMatch(textOf(failed.messages), /PROJECT_RULE_B/)
+  f.commit(f.agent, failed.messages)
+
+  denyB = false
+  const recovered = await f.pre(f.agent)
+  assert.match(textOf(recovered.messages), /PROJECT_RULE_B/)
+  assert.doesNotMatch(textOf(recovered.messages), /PROJECT_RULE_A/)
+})
+
+test('restored and forked sessions refresh project rules against their live cwd', async t => {
+  let cwd = '/workspace/repo/a'
+  const remoteFs = versionedRemoteFs({
+    '/workspace/repo/a/AGENTS.md': 'PROJECT_RULE_A',
+    '/workspace/repo/b/AGENTS.md': 'PROJECT_RULE_B',
+  })
+  const services = {
+    workingDirectory: { get: () => cwd, host: () => ({ id: 'same-remote', cwd }) },
+    execHosts: { handle: id => id },
+    loader: { import: async () => ({ ExecHostFiles: class { files() { return remoteFs } } }) },
+  }
+  const f = await remoteFixture(t, services, cwd)
+  const first = await f.pre(f.agent)
+  assert.match(textOf(first.messages), /PROJECT_RULE_A/)
+  f.commit(f.agent, first.messages)
+  const events = structuredClone(f.agent.session.snapshotEvents())
+  const header = structuredClone(f.agent.session.header)
+  cwd = '/workspace/repo/b'
+
+  const restored = Session.fromRestore('remote-restored', events, { ...header, id: 'remote-restored' }, 0, 'live')
+  const forked = Session.create('remote-forked', events, {
+    ...header, id: 'remote-forked', isSeeded: true, origin: 'subagent', parentSession: f.agent.session.id,
+    delegationDepth: 1,
+  }, events.length)
+  for (const session of [restored, forked]) {
+    const agent = f.createAgent(session)
+    const refreshed = await f.pre(agent)
+    const text = textOf(refreshed.messages)
+    assert.match(text, /PROJECT_RULE_B/)
+    assert.match(text, /\/workspace\/repo\/a\/AGENTS\.md 已移除或不在当前作用域，先前约束不再适用/)
+    f.commit(agent, refreshed.messages)
+  }
+})
+
+test('local hybrid recovery resends the core even with a committed project receipt', async t => {
+  const cwd = '/workspace/repo/a'
+  const fs = versionedRemoteFs({ [`${cwd}/AGENTS.md`]: 'LOCAL_PROJECT' })
+  const f = await fixture(t, sample, { fs }, { inlineProjectRulesMaxBytes: 8192 })
+  const a = f.agent(sessionAt(cwd))
+  const first = await f.pre(a)
+  assert.match(textOf(first.messages), /LOCAL_PROJECT/)
+  f.commit(a, first.messages)
+  await f.load(a, ['5'])
+  f.commit(a, a.inbox.nextStep.splice(0))
+  await f.set('## 1. Missing core\n\n- invalid')
+  const failed = await f.pre(a)
+  assert.equal(meta(failed.messages[0]).kind, 'error')
+  f.commit(a, failed.messages)
+  await f.set(sample.replace('CORE_V1', 'CORE_V2'))
+  const recovered = await f.pre(a)
+  assert.match(textOf(recovered.messages), /CORE_V2/)
+  assert.doesNotMatch(textOf(recovered.messages), /LOCAL_PROJECT/)
+  f.commit(a, recovered.messages)
+  assert.deepEqual((await f.pre(a)).messages, [])
+})
+
+test('local cwd change takes effect within two messages even during a large global update', async t => {
+  let cwd = '/workspace/repo/a'
+  const fs = versionedRemoteFs({
+    '/workspace/repo/a/AGENTS.md': 'LOCAL_A',
+    '/workspace/repo/b/AGENTS.md': 'LOCAL_B',
+  })
+  const f = await fullFixture(t, numberedSample, { fs, workingDirectory: { get: () => cwd } })
+  const a = f.agent(sessionAt(cwd))
+  f.commit(a, (await f.pre(a)).messages)
+  cwd = '/workspace/repo/b'
+  f.hooks.get('session/event')(a.session, a.session.append('workspace-root/change', { cwd }))
+  await f.set(numberedSample.replace('CORE_V1', 'X'.repeat(60000)).replace('GIT_BODY_V1', 'Y'.repeat(65400)))
+  const changed = await f.pre(a)
+  assert.ok(changed.messages.length <= 2)
+  for (const m of changed.messages) assert.ok(Buffer.byteLength(textOf([m])) <= 65536)
+  assert.ok(textOf(changed.messages).includes('LOCAL_B'))
+  assert.ok(textOf(changed.messages).includes('/a/AGENTS.md 已移除'))
+  f.commit(a, changed.messages)
+  const rest = await f.pre(a)
+  assert.deepEqual([...changed.messages, ...rest.messages].flatMap(m => meta(m).entries.map(e => e.number)), [0, 1])
+  assert.doesNotMatch(textOf(rest.messages), /LOCAL_B/)
+  f.commit(a, rest.messages)
+  assert.deepEqual((await f.pre(a)).messages, [])
+})
+
+test('local to remote and back keeps matching versions separate across compaction and restore', async t => {
+  const cwd = '/workspace/repo/a'
+  let host
+  const rules = { [`${cwd}/AGENTS.md`]: 'same-version' }
+  const local = versionedRemoteFs(rules), remote = versionedRemoteFs(rules)
+  local.readBytes = async () => Buffer.from('LOCAL_ONLY')
+  remote.readBytes = async () => Buffer.from('REMOTE_ONLY')
+  const f = await fullFixture(t, sample, {
+    fs: local, workingDirectory: { get: () => cwd, host: () => host },
+    execHosts: { handle: id => id },
+    loader: { import: async () => ({ ExecHostFiles: class { files() { return remote } } }) },
+  })
+  const a = f.agent(sessionAt(cwd))
+  const fire = (type, data) => f.hooks.get('session/event')(a.session, a.session.append(type, data))
+  const deliver = async (marker, core) => {
+    const { messages } = await f.pre(a)
+    const text = textOf(messages)
+    assert.equal(text.split(marker).length, 2)
+    assert.equal(text.includes('CORE_V1'), core)
+    assert.ok(!text.includes(marker === 'LOCAL_ONLY' ? 'REMOTE_ONLY' : 'LOCAL_ONLY'))
+    f.commit(a, messages)
+    for (const session of [a.session, restore(a.session), fork(a.session)]) {
+      assert.deepEqual((await f.pre(f.agent(session))).messages, [])
+    }
+  }
+  await deliver('LOCAL_ONLY', true)
+  host = { id: 'test-host', cwd }
+  fire('workspace-root/change', { cwd, host })
+  await deliver('REMOTE_ONLY', false)
+  fire('compaction/end', { error: 'aborted' })
+  assert.deepEqual((await f.pre(a)).messages, [])
+  fire('compaction/end', {})
+  await deliver('REMOTE_ONLY', true)
+  host = undefined
+  fire('workspace-root/change', { cwd })
+  await deliver('LOCAL_ONLY', false)
+})
+
+for (const stage of ['import', 'constructor', 'files', 'resolve', 'stat', 'readBytes']) {
+  test(`remote ${stage} failure warns once, retries and delivers without local fallback`, async t => {
+    const cwd = '/workspace/repo/a'
+    let offline = true, localProbes = 0
+    const fail = point => { if (offline && stage === point) throw new Error(`unavailable ${point}`) }
+    const fs = versionedRemoteFs({ [`${cwd}/AGENTS.md`]: 'RECOVERED_BODY' })
+    for (const op of ['resolve', 'stat', 'readBytes']) {
+      const original = fs[op]
+      fs[op] = async (path, ...args) => {
+        if (path.endsWith('.md')) fail(op)
+        return original(path, ...args)
+      }
+    }
+    class ExecHostFiles {
+      constructor() { fail('constructor') }
+      files() { fail('files'); return fs }
+    }
+    const f = await remoteFixture(t, {
+      fs: { resolve: async path => { localProbes++; return path }, stat: async () => undefined },
+      workingDirectory: { host: () => ({ id: 'host', cwd }) },
+      execHosts: { handle: id => id },
+      loader: { import: async () => { fail('import'); return { ExecHostFiles } } },
+    }, cwd)
+    const first = await f.pre(f.agent)
+    assert.match(textOf(first.messages), /CORE_V1/)
+    assert.doesNotMatch(textOf(first.messages), /RECOVERED_BODY|全局规则读取异常/)
+    f.commit(f.agent, first.messages)
+    assert.deepEqual((await f.pre(f.agent)).messages, [])
+    assert.equal(f.warnings.length, 1)
+    offline = false
+    const recovered = await f.pre(f.agent)
+    assert.match(textOf(recovered.messages), /RECOVERED_BODY/)
+    assert.doesNotMatch(textOf(recovered.messages), /CORE_V1/)
+    f.commit(f.agent, recovered.messages)
+    assert.deepEqual((await f.pre(f.agent)).messages, [])
+    assert.equal(localProbes, 0)
+  })
+}
+
+test('remote filesystem cache bounds stable versioned metadata work', async t => {
+  const steps = 12
+  const versionedCounts = {}
+  const versionedFs = versionedRemoteFs({ '/workspace/repo/a/AGENTS.md': 'PROJECT_RULE_A' }, versionedCounts)
+  const createServices = remoteFs => ({
+    workingDirectory: { get: () => '/workspace/repo/a', host: () => ({ id: 'same-remote', cwd: '/workspace/repo/a' }) },
+    execHosts: { handle: id => id },
+    // 宿主每次调用 files(handle) 都创建新的操作对象。
+    loader: { import: async () => ({ ExecHostFiles: class { files() { return { ...remoteFs } } } }) },
+  })
+  const versioned = await remoteFixture(t, createServices(versionedFs), '/workspace/repo/a')
+  const versionedInitial = await versioned.pre(versioned.agent)
+  versioned.commit(versioned.agent, versionedInitial.messages)
+  for (const key of Object.keys(versionedCounts)) delete versionedCounts[key]
+  for (let step = 0; step < steps; step += 1) assert.deepEqual((await versioned.pre(versioned.agent, [])).messages, [])
+  const versionedWork = { ...versionedCounts }
+
+  const unversionedCounts = {}
+  const unversionedFs = versionedRemoteFs({ '/workspace/repo/a/AGENTS.md': 'PROJECT_RULE_A' }, unversionedCounts, () => false, false)
+  const unversioned = await remoteFixture(t, createServices(unversionedFs), '/workspace/repo/a')
+  const unversionedInitial = await unversioned.pre(unversioned.agent)
+  unversioned.commit(unversioned.agent, unversionedInitial.messages)
+  for (const key of Object.keys(unversionedCounts)) delete unversionedCounts[key]
+  for (let step = 0; step < steps; step += 1) assert.deepEqual((await unversioned.pre(unversioned.agent, [])).messages, [])
+  t.diagnostic(JSON.stringify({ steps, versionedWork, unversionedWork: unversionedCounts }))
+  assert.equal(versionedWork.resolve, steps * 3)
+  assert.equal(versionedWork.stat, steps * 3)
+  assert.equal(versionedWork.readBytes ?? 0, 0)
+  assert.ok(unversionedCounts.stat > versionedWork.stat * 3)
+  assert.equal(unversionedCounts.readBytes, steps)
+})
+
+for (const versioned of [true, false]) {
+  test(`fresh filesystem views detect same-size edits, additions and removals (versioned=${versioned})`, async t => {
+    const cwd = '/workspace/repo/a'
+    const file = `${cwd}/AGENTS.md`, extra = `${cwd}/CLAUDE.local.md`
+    const rules = { [file]: 'BODY_1' }
+    let directoryVersion = 1
+    class ExecHostFiles {
+      files() {
+        const fs = versionedRemoteFs({ ...rules }, {}, undefined, versioned)
+        const stat = fs.stat
+        fs.stat = async path => {
+          const info = await stat(path)
+          if (versioned && path === cwd) info.version = String(directoryVersion)
+          return info
+        }
+        return fs
+      }
+    }
+    const f = await remoteFixture(t, {
+      workingDirectory: { host: () => ({ id: 'mutable', cwd }) },
+      execHosts: { handle: id => id }, loader: { import: async () => ({ ExecHostFiles }) },
+    }, cwd)
+    const check = async (expected, absent) => {
+      const { messages } = await f.pre(f.agent)
+      assert.match(textOf(messages), expected)
+      assert.doesNotMatch(textOf(messages), absent)
+      f.commit(f.agent, messages)
+      assert.deepEqual((await f.pre(f.agent)).messages, [])
+    }
+    await check(/BODY_1/, /BODY_2/)
+    rules[file] = 'BODY_2'
+    await check(/BODY_2/, /BODY_1|CORE_V1/)
+    rules[extra] = 'EXTRA_RULE'
+    directoryVersion++
+    await check(/EXTRA_RULE/, /BODY_2|CORE_V1/)
+    delete rules[extra]
+    directoryVersion++
+    await check(/CLAUDE\.local\.md 已移除/, /EXTRA_RULE|BODY_2|CORE_V1/)
+  })
+}
+
+test('cancelling an in-flight remote project read aborts without a receipt', async t => {
+  const controller = new AbortController()
+  let readStarted
+  const started = new Promise(resolve => { readStarted = resolve })
+  const remoteFs = {
+    resolve: async target => target,
+    stat: async target => {
+      if (['/workspace/repo', '/workspace/repo/.git', '/workspace/repo/a'].includes(target)) return { type: 'directory', version: `dir:${target}` }
+      if (target === '/workspace/repo/a/AGENTS.md') return { type: 'file', size: 20, version: 'rule:a' }
+      return undefined
+    },
+    readBytes: (target, signal) => new Promise((resolve, reject) => {
+      readStarted()
+      signal.addEventListener('abort', () => reject(signal.reason ?? new Error('cancelled')), { once: true })
+    }),
+  }
+  const services = {
+    workingDirectory: { get: () => '/workspace/repo/a', host: () => ({ id: 'cancel-read', cwd: '/workspace/repo/a' }) },
+    execHosts: { handle: id => id },
+    loader: { import: async () => ({ ExecHostFiles: class { files() { return remoteFs } } }) },
+  }
+  const f = await remoteFixture(t, services, '/workspace/repo/a')
+  const promise = f.pre(f.agent, undefined, { signal: controller.signal })
+  await started
+  controller.abort(new Error('remote read aborted'))
+  await assert.rejects(promise, /remote read aborted/)
+  assert.deepEqual(f.warnings, [])
+  assert.equal(f.agent.session.snapshotEvents().filter(event => event.type === 'user/message').length, 0)
+})
+
 test('project rules read through the official fs instead of a bare file read', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'lean-project-fs-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -868,7 +1413,15 @@ test('a single chapter beyond the message limit is reported once, never truncate
   assert.match(text, /CORE_V1/)
   assert.match(text, /第 1 章正文 700\d+ 字节，超过单条消息上限/)
   assert.doesNotMatch(text, /B{1000}/)
+  assert.match(textOf((await f.pre(a)).messages), /超过单条消息上限/, 'uncommitted notices can be retried')
   f.commit(a, first.messages)
+  assert.deepEqual((await f.pre(a)).messages, [])
+  f.hooks.get('session/event')(a.session, a.session.append('compaction/end', { error: 'failed' }))
+  assert.deepEqual((await f.pre(a)).messages, [])
+  f.hooks.get('session/event')(a.session, a.session.append('compaction/end', {}))
+  const refreshed = await f.pre(a)
+  assert.match(textOf(refreshed.messages), /超过单条消息上限/)
+  f.commit(a, refreshed.messages)
   assert.deepEqual((await f.pre(a)).messages, [])
   await f.set('## 0. 核心\n\n- CORE_V1\n\n## 1. 红线\n\n- RED_BODY_V1\n')
   const fixed = await f.pre(a)

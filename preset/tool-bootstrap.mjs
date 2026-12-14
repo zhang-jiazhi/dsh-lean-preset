@@ -35,12 +35,14 @@
  *    失败时保留消息并告警。非法配置在 preset 挂载时报错。
  */
 
-import { createEpochPromotion, ownSessionEvents } from './compaction-epoch.mjs?release=20260924-failed-compaction'
+import { createEpochPromotion, ownSessionEvents } from './compaction-epoch.mjs?release=20261214-redteam3'
 import { catalogFor, forgetCatalog, rememberCatalog } from './catalog-cache.mjs?release=20261028-022-exposure'
 import { markGatewayEligible, unmarkGatewayEligible } from './gateway-policy.mjs?release=20261106-fixes'
-import { sleepGuardReason, writeGuardReason } from './write-guard.mjs?release=20261203-async-jobs-v2'
-import { isReadOnlyBashArgs } from './bash-readonly-check.mjs?release=20261208-parallel'
-import { prepareToolRegistry, installLeanToolRoot, toolRegistryView, toolRegistrySchemas } from './tool-registry-compat.mjs'
+import { sleepGuardReason, writeGuardReason } from './write-guard.mjs?release=20261213-redteam2'
+import { isReadOnlyBashArgs } from './bash-readonly-check.mjs?release=20261213-redteam2'
+import { withBashOutcome } from './bash-command-outcome.mjs?release=20261214-redteam3'
+import { withPatchEffects } from './session-evidence.mjs?release=20261214-redteam3'
+import { prepareToolRegistry, installLeanToolRoot, isLeanProgramEntry, registryState, toolRegistryView, toolRegistrySchemas } from './tool-registry-compat.mjs'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'anchored-tool-bootstrap'
@@ -285,7 +287,7 @@ const planSections = (assembled) =>
  * the allowlisted sections.
  */
 const keptSectionsOf = (assembled, allowed, promoted, hasMultiEdit = false) =>
-  !promoted || allowed.size === 0
+  allowed.size === 0
     ? []
     : (Array.isArray(assembled?.sections) ? assembled.sections : []).filter(
         (section) =>
@@ -293,6 +295,7 @@ const keptSectionsOf = (assembled, allowed, promoted, hasMultiEdit = false) =>
           typeof section === 'object' &&
           !PLAN_SECTION_NAMES.has(section.name) &&
           allowed.has(section.name) &&
+          (promoted || section.name === 'tools:lean-sdk') &&
           typeof section.text === 'string' &&
           section.text.trim().length > 0,
       ).map((section) => (
@@ -480,6 +483,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   // standing-scope rebinds and admits custom presets and inherited children.
   const CONTEXT_FILTER_KEY = Symbol.for('cordis.filter')
   const managedAgents = new WeakMap()
+  let inPresetScope
   let active = true
   if (typeof ctx.effect === 'function') ctx.effect(() => () => { active = false }, `${name}: exposure owners`)
   const observeAgent = (agent, receiver) => {
@@ -487,8 +491,9 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     const filter = receiver?.[CONTEXT_FILTER_KEY]
     if (typeof filter === 'function' && (!active || !filter.call(receiver, ctx))) return false
     if (managedAgents.get(agent)?.() === true) return true
-    const admitted = typeof filter === 'function'
-      ? () => active && filter.call(receiver, ctx)
+    const admitted = inPresetScope !== undefined
+      ? () => active && inPresetScope(agent)
+      : typeof filter === 'function' ? () => active && filter.call(receiver, ctx)
       // Unscoped legacy/unit dispatches have no carrier. Do not infer ownership
       // of a standard Agent merely because it appears in the global roster.
       : () => active && (agent.session?.header?.agentPreset === undefined || agent.session.header.agentPreset === 'lean')
@@ -507,6 +512,11 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   const isPromoted = (agent) => startPromoted || promotion.status(agent).promoted
   ctx.on('agent/created', function ({ agent }) {
     if (observeAgent(agent, this)) syncExposure(agent.session)
+  })
+  ctx.on('agent-preset/selected', id => {
+    // 选择事件是全局的，Session 头也是创建时的旧值；只用当前作用域接管空会话。
+    const agent = ctx.get?.('agents')?.get?.(id)
+    if (inPresetScope !== undefined && observeAgent(agent)) syncExposure(agent.session)
   })
   ctx.on('session/event', function (session, event) {
     const agent = typeof ctx.get === 'function' ? ctx.get('agents')?.get?.(session.id) : undefined
@@ -558,10 +568,10 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     forgetCatalog(session.id)
   })
 
-  let warned = false
-  const warnOnce = (message) => {
-    if (warned) return
-    warned = true
+  const warned = new Set()
+  const warnOnce = (message, key = message.split(': ', 2)[1] ?? message) => {
+    if (warned.has(key)) return
+    warned.add(key)
     try {
       ctx.logger.warn(message)
     } catch {
@@ -949,7 +959,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     const available = new Set(catalogNamesOf(catalog))
     const missing = required.filter((toolName) => !available.has(toolName))
     if (missing.length > 0) {
-      warnOnce(`${name}: required phase tools missing from the catalog — missing=${JSON.stringify(missing)}; keeping the narrowed catalog`)
+      warnOnce(`${name}: required phase tools missing from the catalog — missing=${JSON.stringify(missing)}; keeping the narrowed catalog`, 'missing-tools')
     }
     return available
   }
@@ -1009,6 +1019,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   const jobOutputResident = residentTools.includes('job_output') && subagentResidentTools.includes('job_output')
   const bashParallelHint = 'For a slow build, test, broad search, or multi-step script, use `run_in_background: true` if useful independent work can overlap. Keep it foreground if all remaining work depends on the result. DSH delivers background completion; do not poll.'
   const TOOL_DESCRIPTION_HINTS = new Map([
+    ['subagent', 'Default: omit provider, model and reasoning_effort together. For a required model, verify the allowed pair via tool_gateway action="call" name="list_subagent_models" first.'],
     ['edit', 'Use for a single targeted edit when you already have the exact current text; use `multi_edit` for several separated edits in one file, and prefer `edit`/`multi_edit` over scripted rewrites (`sed -i`, python heredoc).'],
     ['write', 'Use for new files or full rewrites; prefer `edit` or `multi_edit` for targeted changes.'],
     ['read', 'When you know the paths, request independent files in the same step; use offset/limit for large files.'],
@@ -1022,8 +1033,10 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   const describeWithHint = (definition) => {
     const hint = TOOL_DESCRIPTION_HINTS.get(definition?.name)
     const addBashConcurrency = definition?.name === 'bash' && definition?.isConcurrencySafe === undefined
-    if (hint === undefined && !addBashConcurrency) return definition
-    const next = { ...definition }
+    if (hint === undefined && !addBashConcurrency && definition?.name !== 'apply_patch') return definition
+    const next = { ...definition, origin: definition }
+    if (definition.name === 'bash' && definition.output) next.output = withBashOutcome(definition.output)
+    if (definition.name === 'apply_patch' && definition.output) next.output = withPatchEffects(definition.output)
     if (hint !== undefined && typeof definition?.description === 'string') {
       next.description = `${definition.description}\n\n${hint}`
     }
@@ -1036,7 +1049,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   /** Only the legacy wrapper uses this cache; the registry owns alpha.3 snapshots. */
   const hintedDefinitions = new WeakMap()
   const withDescriptionHint = (definition) => {
-    if (!TOOL_DESCRIPTION_HINTS.has(definition?.name)) return definition
+    if (!TOOL_DESCRIPTION_HINTS.has(definition?.name) && definition?.name !== 'apply_patch') return definition
     const cached = hintedDefinitions.get(definition)
     if (cached !== undefined) return cached
     const hinted = describeWithHint(definition)
@@ -1220,7 +1233,12 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
 
   const installResolveFilter = () => {
     const tools = typeof ctx.get === 'function' ? ctx.get('tools') : undefined
-    if (typeof tools?.setRoot === 'function') return prepareToolRegistry(ctx, tools)
+    if (typeof tools?.setRoot === 'function') return prepareToolRegistry(ctx, tools).then(() => {
+      const registry = registryState(tools), key = registry.scopeOf(ctx)
+      if (key === undefined) return // 无 standing preset 的独立用法仍按 Agent 装配。
+      inPresetScope = agent => registry.scopeChainOf(agent).includes(key)
+      installLeanToolRoot(tools, scope => resolveStateByAgent.get(scope), describeWithHint)
+    })
     installResolveFilterOn(tools)
   }
 
@@ -1268,7 +1286,8 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
       const markHiddenForAgent = (toolName, registration) => {
         if (toolName === GATEWAY_TOOL_NAME) return
         if (TEAM_TOOL_NAMES.includes(toolName)) return
-        if (keep.has(toolName)) {
+        // 官方程序入口只从模型声明进入，不能再经网关绕回自身。
+        if (keep.has(toolName) || isLeanProgramEntry(registration.definition)) {
           // A phase change can make a hidden tool resident (`subagent` after
           // promotion). Its old mark must go, or the gateway would keep serving
           // a tool the model can already call directly.
@@ -1294,8 +1313,8 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
         teamNames: TEAM_TOOL_NAMES,
         teamAllowed: new Set(teamToolsFor(catalog, session)),
       })
-      if (typeof scopedTools?.setRoot === 'function') {
-        installLeanToolRoot(agent.ctx.tools, agent, scope => resolveStateByAgent.get(scope), describeWithHint)
+      if (inPresetScope === undefined && typeof scopedTools?.setRoot === 'function') {
+        installLeanToolRoot(agent.ctx.tools, scope => resolveStateByAgent.get(scope), describeWithHint)
       }
     } catch (error) {
       warnOnce(`${name}: tool exposure sync failed: ${String((error && error.message) || error)}`)
@@ -1392,20 +1411,43 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
   // Defer one full catalog sync to the next microtask so the newly registered
   // tools are marked gateway-eligible without disturbing the current step.
   let toolsChangeScheduled = false
+  let pendingSyncBeforeReady = false
+  const flushToolsChange = () => {
+    const currentAgents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+    // Invalidate synchronously, refresh once per burst. A step that already
+    // observed this revision need not project the same schemas again.
+    for (const agent of currentAgents?.list?.() ?? []) {
+      if (!managesAgent(agent)) continue
+      try {
+        syncExposure(agent.session)
+      } catch (error) {
+        warnOnce(`${name}: tools/change sync failed: ${String(error)}`)
+      }
+    }
+  }
   const registryReady = installResolveFilter()
+  let registryInitialized = registryReady === undefined
+  if (registryReady !== undefined) {
+    registryReady.then(() => {
+      registryInitialized = true
+      if (pendingSyncBeforeReady) {
+        pendingSyncBeforeReady = false
+        flushToolsChange()
+      }
+    }, () => {})
+  }
 
   ctx.on('tools/change', () => {
     catalogRevision += 1
+    if (!registryInitialized) {
+      pendingSyncBeforeReady = true
+      return
+    }
     if (toolsChangeScheduled) return
     toolsChangeScheduled = true
     queueMicrotask(() => {
       toolsChangeScheduled = false
-      const currentAgents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
-      // Invalidate synchronously, refresh once per burst. A step that already
-      // observed this revision need not project the same schemas again.
-      for (const agent of currentAgents?.list?.() ?? []) {
-        if (managesAgent(agent)) syncExposure(agent.session)
-      }
+      flushToolsChange()
     })
   })
 

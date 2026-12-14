@@ -43,9 +43,9 @@ const fork = parent => {
   }, seed.length)
 }
 
-/** The 8 tools the audit measured as mislabelled extension plugins. */
+/** The 8 tools that become resident after bootstrap promotion (synced with lean.patch.yml). */
 const PROMOTED_AFTER_BOOTSTRAP = [
-  'write', 'edit', 'apply_patch', 'job_output', 'todo_write', 'subagent', 'ask_user_question', 'web_fetch',
+  'write', 'edit', 'apply_patch', 'run_code', 'todo_write', 'subagent', 'ask_user_question', 'web_fetch',
 ]
 
 function hookFixture(config = {}, skillOverrides = {}) {
@@ -394,7 +394,8 @@ test('opt11 P2-3/P1-1/P1-2: the live alpha.3 registry renders the plugin index a
       ...(bootstrapConfig.subagentCompactionTools ?? []),
     ])
     for (const name of managed) {
-      if (['skill_load', 'skill_search', 'tool_gateway'].includes(name)) continue
+      // 0.3.0-alpha.1 reserves `run_code` exclusively for PtcToolRegistry.
+      if (['skill_load', 'skill_search', 'tool_gateway', 'run_code'].includes(name)) continue
       ctx.tools.register({
         name, description: name, parameters: { type: 'object', properties: {} },
         output: { schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }, render: (_args, value) => [{ type: 'text', text: value.text }] },

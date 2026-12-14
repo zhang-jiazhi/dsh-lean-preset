@@ -18,10 +18,11 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { isFailedCompaction, ownSessionEvents } from './compaction-epoch.mjs?release=20260924-failed-compaction'
+import { isFailedCompaction, ownSessionEvents } from './compaction-epoch.mjs?release=20261214-redteam3'
 import { isGatewayEligible } from './gateway-policy.mjs?release=20261106-fixes'
 import { prepareToolRegistry, toolRegistryView } from './tool-registry-compat.mjs'
 import { explainSkill } from './skill-provenance.mjs?release=20261205-skill-provenance'
+import { arbitrateStepNotice } from './notice-bus.mjs?release=20261210-redteam'
 
 const contentDigest = text => createHash('sha256').update(text).digest('hex')
 
@@ -202,19 +203,30 @@ function isDelegationToolCall(name, rawArgs) {
   return false
 }
 
+// 只在来源元数据中保存可见名称，不把目录或技能正文重复塞入模型消息。
+function catalogReceipt(snapshot) {
+  const catalog = { skills: [...snapshot.skills], gatewayUnits: [...snapshot.gatewayUnits] }
+  return Buffer.byteLength(JSON.stringify(catalog)) <= 16384 ? { catalog } : {}
+}
+
 function acceptManifest(state, message) {
   const source = message?.source
   if (source?.kind === CAPABILITY_KIND && source.form === 'notice' && typeof source.capabilities?.digest === 'string') {
     state.manifestDigest = source.capabilities.digest
-    if (state.pendingSnapshot && state.pendingSnapshot.messageId === message.id) {
-      state.frozenSkillNames = state.pendingSnapshot.skills
-      state.frozenGatewayUnits = state.pendingSnapshot.gatewayUnits
-      state.pendingSnapshot = null
-    }
   }
-  if (source?.kind === CAPABILITY_DELTA_KIND && state.pendingSnapshot && state.pendingSnapshot.messageId === message.id) {
-    state.frozenSkillNames = state.pendingSnapshot.skills
-    state.frozenGatewayUnits = state.pendingSnapshot.gatewayUnits
+  if ((source?.kind === CAPABILITY_KIND || source?.kind === CAPABILITY_DELTA_KIND) && source.form === 'notice' && state.manifestDigest !== null) {
+    const pending = state.pendingSnapshot
+    const catalog = source.capabilities?.catalog
+    if (pending && pending.messageId === message.id) {
+      state.frozenSkillNames = pending.skills
+      state.frozenGatewayUnits = pending.gatewayUnits
+    } else if (catalog && [catalog.skills, catalog.gatewayUnits].every(names => Array.isArray(names) && names.every(n => typeof n === 'string'))) {
+      state.frozenSkillNames = new Set(catalog.skills)
+      state.frozenGatewayUnits = new Set(catalog.gatewayUnits)
+    } else {
+      state.frozenSkillNames = null
+      state.frozenGatewayUnits = null
+    }
     state.pendingSnapshot = null
   }
   if (source?.kind === NUDGE_KIND && typeof source.domain === 'string') {
@@ -429,7 +441,7 @@ const KNOWN_PLUGIN_FAMILIES = [
   { key: 'mneme-choro', match: n => n.startsWith('choro_'), label: '`choro_*`（知识图谱页）', hint: '检索模块图谱与结构化知识页' },
   { key: 'search-history', match: n => n === 'search_history' || n === 'history_context', label: '`search_history`/`history_context`', hint: '检索历史 DSH 会话上下文' },
   { key: 'present', match: n => n === 'present', label: '`present`', hint: '结构化表格/图表/卡片呈现' },
-  { key: 'cordis', match: n => n.startsWith('cordis_'), label: '`cordis_*`', hint: '检查或操作 Cordis 插件组合' },
+  { key: 'cordis', match: n => n.startsWith('cordis_'), exactNames: true, label: 'Cordis 运行时检查', hint: '检查或操作 Cordis 插件组合' },
   { key: 'translate', match: n => n.startsWith('translate_'), label: '`translate_*`（沉浸式翻译）', hint: '文本或网页翻译' },
   { key: 'cua', match: n => n.startsWith('cua') || n.startsWith('computer_'), label: '`cua*`（桌面 GUI 操作）', hint: '操作 macOS 桌面应用界面' },
   { key: 'batch', match: n => n === 'batch', label: '`batch`', hint: '用 JS/TS 脚本单次批量调用多工具并聚合返回' },
@@ -441,7 +453,7 @@ const KNOWN_PLUGIN_FAMILIES = [
   { key: 'session', match: n => n.startsWith('session_'), label: '`session_*`', hint: '查询当前或历史会话事件/追踪' },
   { key: 'terminal', match: n => n.startsWith('terminal_') || n.startsWith('user_terminal_'), label: '`terminal_*`/`user_terminal_*`', hint: '需要交互式 TTY/stdin 的终端会话' },
   { key: 'mcp-resources', match: n => ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'].includes(n), label: 'MCP 资源（按服务、URI 发现和读取）', exactNames: true },
-  { key: 'aux', match: n => ['job_list', 'job_kill', 'skill_search', 'rule_load', 'rule_search', 'list_subagent_models', 'subagent_fork', 'str_replace_editor', 'propose_action', 'load_workspace_dependencies'].includes(n), label: '辅助按需工具', hint: '按精确名直调' },
+  { key: 'aux', match: n => ['job_output', 'job_list', 'job_kill', 'skill_search', 'rule_load', 'rule_search', 'list_subagent_models', 'subagent_fork', 'str_replace_editor', 'propose_action', 'load_workspace_dependencies'].includes(n), label: '辅助按需工具', hint: '按精确名直调' },
 ]
 
 /**
@@ -466,7 +478,7 @@ const KNOWN_PLUGIN_FAMILIES = [
  */
 const DEFAULT_RESIDENT_TOOLS = new Set([
   'bash', 'ssh', 'read', 'grep', 'glob', 'write', 'edit', 'multi_edit', 'apply_patch',
-  'job_output', 'todo_write', 'read_image', 'subagent', 'ask_user_question',
+  'run_code', 'todo_write', 'read_image', 'subagent', 'ask_user_question',
   'tool_gateway', 'exit_plan_mode', 'skill_load', 'send_message', 'web_fetch',
 ])
 const TEAM_TOOLS = new Set([
@@ -716,6 +728,8 @@ export function apply(ctx, config = {}) {
         const inherited = freshManifestState()
         for (const message of inheritedMessages(session)) acceptManifest(inherited, message)
         state.manifestDigest = inherited.manifestDigest
+        state.frozenSkillNames = inherited.frozenSkillNames
+        state.frozenGatewayUnits = inherited.frozenGatewayUnits
         for (const domain of inherited.nudgedDomains) state.nudgedDomains.add(domain)
       }
       manifestStates.set(session, state)
@@ -737,11 +751,38 @@ export function apply(ctx, config = {}) {
       }
     })
 
+    const lookupFor = (agent, signal) => {
+      const session = agent?.session
+      const wd = agent?.ctx?.get?.('workingDirectory') ?? ctx.get?.('workingDirectory')
+      let remoteHost
+      try {
+        remoteHost = session && typeof wd?.host === 'function' ? wd.host(session) : undefined
+      } catch { remoteHost = undefined }
+      if (remoteHost !== undefined && typeof remoteHost.id === 'string' && remoteHost.id.length > 0) {
+        return {
+          scope: agent ?? ctx,
+          ...(typeof remoteHost.cwd === 'string' && remoteHost.cwd.length > 0 ? { cwd: remoteHost.cwd } : {}),
+          host: remoteHost.id,
+          signal,
+        }
+      }
+      let liveCwd
+      try {
+        const dir = session && typeof wd?.get === 'function' ? wd.get(session) : undefined
+        if (typeof dir === 'string' && dir.length > 0) liveCwd = dir
+      } catch { /* fall back to session.header.cwd */ }
+      return {
+        scope: agent ?? ctx,
+        cwd: liveCwd ?? session?.header?.cwd,
+        signal,
+      }
+    }
+
     ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next) => {
       const decision = await next()
       if (decision?.kind === 'reject' || !agent?.session || signal?.aborted) return decision
       const session = agent.session
-      const lookup = { scope: agent, cwd: session.header?.cwd, signal }
+      const lookup = lookupFor(agent, signal)
       const added = []
       const pendingMessages = Array.isArray(decision.messages) ? decision.messages : []
       // Mirror `dsh-agent-instructions`: an empty step-1 decision is how the host
@@ -764,7 +805,9 @@ export function apply(ctx, config = {}) {
       const getCatalog = () => catalogRequest ??= observeCatalog(ctx.skills, lookup)
 
       // 1. Dynamic compact capability manifest (once per session + once after real compaction).
-      if (injectCapabilityManifest && effManifest.manifestDigest === null
+      // 旧版回执仅含摘要。首次恢复时核对一次当前清单，内容一致则静默重建基线。
+      const restoreLegacy = step === 1 && !isSubagent(agent) && mstate.manifestDigest !== null && !mstate.frozenSkillNames
+      if (injectCapabilityManifest && (effManifest.manifestDigest === null || restoreLegacy)
         && (capabilityManifestForSubagents || !isSubagent(agent))) {
         try {
           await ensureRegistry()
@@ -794,24 +837,28 @@ export function apply(ctx, config = {}) {
             const text = `【LEAN 动态能力清单】本会话已激活以下实时技能与插件能力：\n\n${sections.join('\n\n')}`
             const digest = contentDigest(text)
             const messageId = `lean-capabilities-${randomUUID()}`
-            added.push({
-              id: messageId,
-              role: 'user',
-              content: [{ type: 'text', text }],
-              source: {
-                kind: CAPABILITY_KIND,
-                form: 'notice',
-                summary: '已注入技能与插件动态能力清单',
-                capabilities: { version: 1, digest },
-              },
-            })
-            effManifest.manifestDigest = digest
-            if (catalog.complete) {
-              mstate.pendingSnapshot = {
-                messageId,
-                skills: new Set(catalog.skills.filter(s => allowsModel(s, true)).map(s => s.name)),
-                gatewayUnits: summarizeGatewayUnits(collectGatewayToolNames(ctx, agent)),
-              }
+            const snapshot = {
+              messageId,
+              skills: new Set(catalog.skills.filter(s => allowsModel(s, true)).map(s => s.name)),
+              gatewayUnits: summarizeGatewayUnits(collectGatewayToolNames(ctx, agent)),
+            }
+            if (restoreLegacy && digest === mstate.manifestDigest) {
+              mstate.frozenSkillNames = snapshot.skills
+              mstate.frozenGatewayUnits = snapshot.gatewayUnits
+            } else {
+              mstate.pendingSnapshot = snapshot
+              added.push({
+                id: messageId,
+                role: 'user',
+                content: [{ type: 'text', text }],
+                source: {
+                  kind: CAPABILITY_KIND,
+                  form: 'notice',
+                  summary: '已注入技能与插件动态能力清单',
+                  capabilities: { version: 1, digest, ...catalogReceipt(snapshot) },
+                },
+              })
+              effManifest.manifestDigest = digest
             }
           }
         } catch (error) {
@@ -866,6 +913,7 @@ export function apply(ctx, config = {}) {
                   kind: CAPABILITY_DELTA_KIND,
                   form: 'notice',
                   summary: '窗口内技能与工具热更新尾注',
+                  capabilities: { version: 1, ...catalogReceipt(mstate.pendingSnapshot) },
                 },
               })
             }
@@ -921,7 +969,8 @@ export function apply(ctx, config = {}) {
               continue
             }
             versions.set(skillName, digest)
-            mstate.compactedReinjectSkills.delete(activeName)
+            // Keep `activeName` in `compactedReinjectSkills` until durable commit (`acceptManifest`),
+            // so a rejected or aborted step does not drop active workflow-skill recovery.
             added.push({
               id: `skill-reanchor-${skillName}-${randomUUID()}`,
               role: 'user',
@@ -936,6 +985,7 @@ export function apply(ctx, config = {}) {
       }
 
       // 3. Zero-resident-cost skill intent nudge for high-precision human prompts.
+      let pendingNudge
       if (skillIntentNudge && Array.isArray(messages) && messages.length > 0) {
         const userRequests = []
         for (const msg of messages) {
@@ -961,21 +1011,23 @@ export function apply(ctx, config = {}) {
                 if (candidates.some(n => versions.has(n))) continue
                 const shown = candidates.slice(0, 3)
                 const primary = shown[0]
-                effManifest.nudgedDomains.add(rule.domain)
-                added.push({
-                  id: `lean-skill-nudge-${rule.domain}-${randomUUID()}`,
-                  role: 'user',
-                  content: [{
-                    type: 'text',
-                    text: `技能匹配提示：当前请求命中已安装技能 ${shown.map(n => `\`${n}\``).join('、')}，建议直接调用 skill_load({"name":"${primary}"}) 加载专用流程。`,
-                  }],
-                  source: {
-                    kind: NUDGE_KIND,
-                    form: 'notice',
-                    summary: `技能匹配提示（${rule.domain}）`,
-                    domain: rule.domain,
+                pendingNudge = {
+                  domain: rule.domain,
+                  notice: {
+                    id: `lean-skill-nudge-${rule.domain}-${randomUUID()}`,
+                    role: 'user',
+                    content: [{
+                      type: 'text',
+                      text: `技能匹配提示：当前请求命中已安装技能 ${shown.map(n => `\`${n}\``).join('、')}，建议直接调用 skill_load({"name":"${primary}"}) 加载专用流程。`,
+                    }],
+                    source: {
+                      kind: NUDGE_KIND,
+                      form: 'notice',
+                      summary: `技能匹配提示（${rule.domain}）`,
+                      domain: rule.domain,
+                    },
                   },
-                })
+                }
                 break // At most one nudge per step to keep prompt minimal.
               }
             }
@@ -986,7 +1038,19 @@ export function apply(ctx, config = {}) {
         }
       }
 
-      return added.length > 0 ? { ...decision, messages: [...pendingMessages, ...added] } : decision
+      let nextDecision = added.length > 0 ? { ...decision, messages: [...pendingMessages, ...added] } : decision
+      if (pendingNudge !== undefined) {
+        const { accepted, decision: arbitrated } = arbitrateStepNotice(session, step, nextDecision, pendingNudge.notice, {
+          mandatory: false,
+          priority: 30,
+          onDisplaced: () => { effManifest.nudgedDomains.delete(pendingNudge.domain) },
+        })
+        if (accepted) {
+          effManifest.nudgedDomains.add(pendingNudge.domain)
+          nextDecision = arbitrated
+        }
+      }
+      return nextDecision
     })
 
     // 4. Bounded Phase-D red-team gate for explicit user `/boost` turns that ran
@@ -1074,6 +1138,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'skill_search',
+    host: 'independent',
     isConcurrencySafe: ALWAYS_CONCURRENCY_SAFE,
     description: 'Discover a specialized workflow when the task needs one and no suitable skill is already known. Returns matching names and applicability, not a checklist to load in full. Ordinary work with sufficient context needs no skill lookup. Use skill_load only for a relevant workflow, and reuse valid instructions already in context.',
     parameters: toJsonSchema({
@@ -1086,11 +1151,19 @@ export function apply(ctx, config = {}) {
     },
     async execute(args, exec) {
       const query = String(args.query ?? '').trim().toLowerCase()
-      const lookup = {
-        scope: exec?.agent ?? ctx,
-        cwd: exec?.agent?.session?.header?.cwd,
-        signal: exec?.signal,
-      }
+      const agent = exec?.agent
+      const session = agent?.session
+      const wd = agent?.ctx?.get?.('workingDirectory') ?? ctx.get?.('workingDirectory')
+      let remoteHost
+      try { remoteHost = session && typeof wd?.host === 'function' ? wd.host(session) : undefined } catch { remoteHost = undefined }
+      let liveCwd
+      try {
+        const dir = session && typeof wd?.get === 'function' ? wd.get(session) : undefined
+        if (typeof dir === 'string' && dir.length > 0) liveCwd = dir
+      } catch { /* fall back */ }
+      const lookup = remoteHost !== undefined && typeof remoteHost.id === 'string' && remoteHost.id.length > 0
+        ? { scope: agent ?? ctx, ...(typeof remoteHost.cwd === 'string' && remoteHost.cwd.length > 0 ? { cwd: remoteHost.cwd } : {}), host: remoteHost.id, signal: exec?.signal }
+        : { scope: agent ?? ctx, cwd: liveCwd ?? session?.header?.cwd, signal: exec?.signal }
       if (args.explain === true) {
         const report = await explainSkill(ctx.skills, query, lookup, () => observeCatalog(ctx.skills, lookup), allowsModel)
         return { text: JSON.stringify(report, null, 2) }
@@ -1118,6 +1191,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'skill_load',
+    host: 'independent',
     isConcurrencySafe: ALWAYS_CONCURRENCY_SAFE,
     description: 'Load a specialized skill workflow by exact name (see the session capability manifest or skill_search). Reuses unchanged text already delivered or pending, reloads changed content, and permits reloading after compaction; loading a skill is not an approval or task-completion checkpoint.',
     parameters: toJsonSchema({
@@ -1131,11 +1205,17 @@ export function apply(ctx, config = {}) {
       try {
         const agent = exec?.agent
         if (!agent?.session) throw new Error('skill_load requires an agent context.')
-        const lookup = {
-          scope: agent,
-          cwd: agent.session.header.cwd,
-          signal: exec?.signal,
-        }
+        const wd = agent.ctx?.get?.('workingDirectory') ?? ctx.get?.('workingDirectory')
+        let remoteHost
+        try { remoteHost = typeof wd?.host === 'function' ? wd.host(agent.session) : undefined } catch { remoteHost = undefined }
+        let liveCwd
+        try {
+          const dir = typeof wd?.get === 'function' ? wd.get(agent.session) : undefined
+          if (typeof dir === 'string' && dir.length > 0) liveCwd = dir
+        } catch { /* fall back */ }
+        const lookup = remoteHost !== undefined && typeof remoteHost.id === 'string' && remoteHost.id.length > 0
+          ? { scope: agent, ...(typeof remoteHost.cwd === 'string' && remoteHost.cwd.length > 0 ? { cwd: remoteHost.cwd } : {}), host: remoteHost.id, signal: exec?.signal }
+          : { scope: agent, cwd: liveCwd ?? agent.session.header.cwd, signal: exec?.signal }
         const summary = (await ctx.skills.list(lookup)).find(skill => skill.name === args.name)
         if (!summary || !allowsModel(summary, true)) return unavailable()
         const skill = await ctx.skills.get(args.name, lookup)

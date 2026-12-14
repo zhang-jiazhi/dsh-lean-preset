@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { apply as gateway } from '../tool-gateway.mjs'
 import { apply as normalize } from '../tool-call-normalizer.mjs'
 import { markGatewayEligible } from '../gateway-policy.mjs?release=20261106-fixes'
-import { composableTools, prepareToolRegistry } from '../tool-registry-compat.mjs'
+import { composableTools, prepareToolRegistry, registryState } from '../tool-registry-compat.mjs'
 import { runtime, mountAgentLoopTestDependencies, mountAgentLoopTestHarness, toolView } from './runtime-helper.mjs'
 
 test('an incomplete tools API and a missing alpha.3 loader fail explicitly', async () => {
@@ -16,6 +16,36 @@ const { ToolsService } = await runtime('@deepseek-ai/dsh-tools')
 if (typeof ToolsService.prototype.setRoot === 'function') {
   const { Context } = await runtime('@deepseek-ai/cordis')
   const { NativeToolRegistry } = await runtime('@deepseek-ai/dsh-tools/pipeline')
+
+  test('alpha.3 preparation retries after a transient loader failure', async () => {
+    const owner = Object.create(ToolsService.prototype)
+    owner.get = () => undefined
+    owner.getAll = () => []
+    owner.setRoot = () => {}
+    const modules = new Map(await Promise.all(
+      ['dsh-tools/pipeline', 'dsh-scope', 'dsh-tools', 'cordis'].map(async name => [
+        '@deepseek-ai/' + name, await runtime('@deepseek-ai/' + name),
+      ]),
+    ))
+    let fail = true
+    let imports = 0
+    const ctx = {
+      get(name) {
+        return name === 'loader' ? {
+          async import(id) {
+            imports += 1
+            if (fail && id.endsWith('/pipeline')) throw new Error('transient loader failure')
+            return modules.get(id)
+          },
+        } : undefined
+      },
+    }
+    await assert.rejects(prepareToolRegistry(ctx, owner), /transient loader failure/)
+    fail = false
+    await prepareToolRegistry(ctx, owner)
+    assert.equal(registryState(owner).initialized, true)
+    assert.ok(imports >= 8, 'retry must re-run all loader imports')
+  })
 
   const definition = execute => ({
     name: 'hidden_probe', description: 'included registration probe',

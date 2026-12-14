@@ -24,12 +24,12 @@ export function prepareToolRegistry(ctx, tools = ctx.tools) {
   if (!composableTools(tools)) return undefined
   const owner = ownerOf(tools)
   const existing = owner[STATE]
-  if (existing !== undefined) return existing.ready
-  const state = {
+  if (existing?.ready !== undefined) return existing.ready
+  const state = existing ?? {
     get: owner.get, getAll: owner.getAll, layers: new WeakMap(), contexts: new WeakMap(),
     includes: new WeakMap(), roots: new WeakMap(),
   }
-  Object.defineProperty(owner, STATE, { value: state })
+  if (existing === undefined) Object.defineProperty(owner, STATE, { value: state })
   state.ready = (async () => {
     let loader = ctx.get?.('loader')
     // A traced loader uses the caller's baseUrl (the local preset directory).
@@ -110,7 +110,16 @@ export function prepareToolRegistry(ctx, tools = ctx.tools) {
       return () => { record.active = false; records.includes.delete(record); return dispose() }
     }
     state.initialized = true
-  })()
+  })().catch(error => {
+    // A transient loader failure must not poison this ToolsService for the
+    // lifetime of the host. Keep the state object, but allow a later caller to
+    // start one shared retry after all current waiters observe the failure.
+    if (owner[STATE] === state) {
+      state.ready = undefined
+      state.initialized = false
+    }
+    throw error
+  })
   return state.ready
 }
 
@@ -219,8 +228,7 @@ function scopedToolSource(tools, agent) {
   const state = registryState(tools)
   if (state?.initialized !== true) throw new Error('LEAN alpha.3 registry adapter is not initialized')
   const context = contextOf(state, tools)
-  // A new child may temporarily select its parent's LEAN root before its own
-  // exposure state exists. Read that root's original scoped registrations.
+  // 曝光初始化读本作用域根的原始候选，不从模型已裁剪的目录反推。
   let root
   for (const scope of state.scopeChainOf(agent)) {
     root = state.roots.get(scope)
@@ -261,27 +269,42 @@ const sameDeclaration = (entry, current) => {
       : Object.is(entry[key], current[key])))
 }
 
-/** A real, Agent-owned native root; the host supplies its scoped registrations. */
-export function installLeanToolRoot(tools, agent, stateFor, hint) {
+const PROGRAM_ENTRIES_KEY = Symbol.for('@local/dsh-agent-preset-lean/program-entries')
+const leanProgramEntries = globalThis[PROGRAM_ENTRIES_KEY] ?? (globalThis[PROGRAM_ENTRIES_KEY] = new WeakSet())
+export const markLeanProgramEntry = definition => { leanProgramEntries.add(definition) }
+export const isLeanProgramEntry = definition => leanProgramEntries.has(definition)
+
+/** 工具根由调用它的作用域持有；同一预设根按各 Agent 自己的状态投影。 */
+export function installLeanToolRoot(tools, stateFor, hint) {
   const state = registryState(tools)
   if (state?.initialized !== true) throw new Error('LEAN alpha.3 registry adapter is not initialized')
-  if (state.roots.has(agent)) return
+  const key = state.scopeOf(tools.ctx)
+  if (key === undefined) throw new Error('LEAN tool root requires a scope')
+  state.rootMeta ??= new WeakMap()
+  const existingMeta = state.rootMeta.get(key)
+  if (existingMeta?.ownerCtx === tools.ctx) return
   const context = contextOf(state, tools)
-  const native = new state.pipeline.NativeToolRegistry('LEAN Agent tools')
+  // Reuse the scope's existing NativeToolRegistry on Cordis overlap reload
+  // (`new apply -> old dispose`) so already-registered tools are preserved while
+  // transferring `tools.setRoot` ownership to the new fiber.
+  const native = existingMeta?.native ?? new state.pipeline.NativeToolRegistry('LEAN scoped tools')
+  if (typeof existingMeta?.disposeRoot === 'function') {
+    try { existingMeta.disposeRoot() } catch { /* best-effort */ }
+  }
   const clones = new WeakMap()
   const project = (definition, scope) => {
+    // 宿主安装校验查询的是预设键，不是 Agent。切换通知到达前不可直出整个目录。
+    if (scope?.session === undefined) return definition
     const exposure = stateFor(scope)
-    if (exposure?.admitted !== undefined && !exposure.admitted()) return definition
-    if (exposure === undefined) {
-      if (scope?.session === undefined) return definition
-      throw new Error('LEAN registry exposure state is unavailable for this Agent')
-    }
+    if (exposure === undefined || exposure.admitted?.() === false) return undefined
     const toolName = definition.name
-    const allowed = toolName === 'run_code' || (exposure.teamNames.includes(toolName)
-      ? exposure.teamAllowed.has(toolName) : exposure.keep.has(toolName))
+    const allowed = exposure.teamNames.includes(toolName)
+      ? exposure.teamAllowed.has(toolName) : exposure.keep.has(toolName)
     if (!allowed) return undefined
     const registration = effectiveRecord(state, context, tools, toolName, scope, definition)
     if (registration.when !== undefined) return undefined
+    // 官方 SDK 和程序生命周期都依赖原始工具定义的身份。
+    if (isLeanProgramEntry(definition)) return definition
     const cached = clones.get(registration)
     if (cached?.epoch === context.epoch) return cached.entry
     const current = { ...hint(definition) }
@@ -296,9 +319,9 @@ export function installLeanToolRoot(tools, agent, stateFor, hint) {
     clones.set(registration, { epoch: context.epoch, entry: current })
     return current
   }
-  state.roots.set(agent, native)
+  state.roots.set(key, native)
   try {
-    tools.setRoot({
+    const disposeRoot = tools.setRoot({
       register: definition => native.register(definition),
       include: source => native.include(source),
       get(name, scope) {
@@ -307,23 +330,60 @@ export function installLeanToolRoot(tools, agent, stateFor, hint) {
       },
       getAll(scope) { return native.getAll(scope).map(definition => project(definition, scope)).filter(Boolean) },
     })
+    const meta = { ownerCtx: tools.ctx, native, disposeRoot }
+    state.rootMeta.set(key, meta)
+    tools.ctx.effect(() => () => {
+      if (state.rootMeta.get(key) === meta) {
+        state.rootMeta.delete(key)
+        if (state.roots.get(key) === native) state.roots.delete(key)
+      }
+    })
   } catch (error) {
-    state.roots.delete(agent)
+    if (state.roots.get(key) === native && !existingMeta) state.roots.delete(key)
     throw error
   }
 }
 
-/** The official alpha.3 scheduler/policy pipeline with a call-private source. */
-export async function executeGatewayTools(ctx, input, admissions, eligible) {
+/** The official scheduler/policy pipeline with a call-private source. */
+export async function executeGatewayTools(ctx, input, admissions, eligible, requiresExclusive) {
   if (!composableTools(ctx.tools)) {
-    return ctx.tools.execute({ ...input, toolSet: {
-      dispose() {},
-      view(scope) { return admitted(scope) },
-    } })
+    // 旧宿主没有单项调度覆盖点；包含有状态目标的批次保守串行。
+    const serial = requiresExclusive !== undefined && input.calls.some(call => requiresExclusive(call.name))
+    return ctx.tools.execute({ ...input, ...(serial ? { maxParallelToolCalls: 1 } : {}),
+      toolSet: { dispose() {}, view(scope) { return admitted(scope) } },
+    })
   }
   await prepareToolRegistry(ctx)
   const { ToolExecutionPipeline, executeToolBatch } = registryState(ctx.tools).pipeline
-  return executeToolBatch(input, new ToolExecutionPipeline(ctx.tools.ctx, {
+  const inheritParent = input.parent
+  const inheritRootCallId = input.rootCallId
+  const activeHost = inheritParent === undefined ? input.host : undefined
+  const needsCustomPipeline = requiresExclusive !== undefined || inheritParent !== undefined || inheritRootCallId !== undefined
+  const GatewayPipeline = !needsCustomPipeline ? ToolExecutionPipeline : class extends ToolExecutionPipeline {
+    createExecution(exec) {
+      if (inheritParent === undefined && inheritRootCallId === undefined) return super.createExecution(exec)
+      return super.createExecution({
+        ...exec,
+        ...(inheritParent !== undefined && exec.parent === undefined ? { parent: inheritParent } : {}),
+        ...(inheritRootCallId !== undefined && exec.rootCallId === undefined ? { rootCallId: inheritRootCallId } : {}),
+      })
+    }
+    executionMode(exec) {
+      // 网关只能收紧该批次的调度，不提升目标的并发权限，也不替换工具定义。
+      return requiresExclusive !== undefined && requiresExclusive(exec.name) ? { kind: 'exclusive' } : super.executionMode(exec)
+    }
+  }
+  const hostWrapped = activeHost !== undefined ? new WeakMap() : undefined
+  const bindHost = definition => {
+    if (activeHost === undefined || definition.host === 'independent' || definition.host === 'explicit') return definition
+    let wrapped = hostWrapped.get(definition)
+    if (wrapped === undefined) {
+      wrapped = { ...definition, origin: definition, resolveHost: () => activeHost }
+      hostWrapped.set(definition, wrapped)
+    }
+    return wrapped
+  }
+  return executeToolBatch(input, new GatewayPipeline(ctx.tools.ctx, {
     get(name, scope) {
       if (scope !== input.agent) return undefined
       const captured = admissions.get(name)
@@ -334,7 +394,7 @@ export async function executeGatewayTools(ctx, input, admissions, eligible) {
       const definition = get(name)
       if (definition === undefined || definition !== captured.definition) return undefined
       const live = record(definition)
-      if (live === captured.registration && live.definition === definition && eligible(name, live, scope)) return definition
+      if (live === captured.registration && live.definition === definition && eligible(name, live, scope)) return bindHost(definition)
       return undefined
     },
   }))

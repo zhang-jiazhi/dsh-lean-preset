@@ -5,7 +5,7 @@
  *    with `old_string not found`, returns the closest matching ±radius lines
  *    with 1-based line numbers so the model can fix the edit immediately
  *    without spending an extra `read` round-trip.
- * 2. `quickSyntaxCheck(filePath)`: authoritative, zero-false-positive syntax
+ * 2. `quickSyntaxCheck(filePath)`: best-effort syntax
  *    validation for `.json` (`JSON.parse`) and `.js`/`.mjs`/`.cjs`
  *    (`node --check`, pure V8 parse, never executes user code). Silent (0 bytes)
  *    on valid files; returns a concise diagnostic on syntax errors.
@@ -102,10 +102,13 @@ export function findClosestSnippet(source, oldString, options = {}) {
   const end = Math.min(desiredEnd, start + maxLines - 1)
 
   const width = String(end + 1).length
+  const maxLineChars = Math.max(80, Math.min(240, maxChars - width - 16))
   const rendered = []
   let chars = 0
   for (let idx = start; idx <= end; idx += 1) {
-    const line = `${String(idx + 1).padStart(width, ' ')} | ${fileLines[idx]}`
+    const raw = fileLines[idx]
+    const clipped = raw.length > maxLineChars ? `${raw.slice(0, maxLineChars - 3)}...` : raw
+    const line = `${String(idx + 1).padStart(width, ' ')} | ${clipped}`
     if (rendered.length > 0 && chars + line.length + 1 > maxChars) {
       rendered.push('... (truncated)')
       break
@@ -153,6 +156,8 @@ export function quickSyntaxCheck(filePath, content) {
 
   try {
     if (ext === '.json') {
+      // 这些配置允许 JSONC。没有对应解析器时跳过，避免提示删除合法注释或尾逗号。
+      if (/(?:^|[\\/])(?:(?:ts|js)config(?:\.[^\\/]+)?|\.eslintrc|\.vscode[\\/][^\\/]+)\.json$/i.test(filePath)) return { ok: true }
       let text = typeof content === 'string' ? content : undefined
       if (text === undefined) {
         const info = statSync(filePath)
@@ -162,7 +167,7 @@ export function quickSyntaxCheck(filePath, content) {
         return { ok: true }
       }
       try {
-        JSON.parse(text)
+        JSON.parse(text.replace(/^\uFEFF/, ''))
         return { ok: true }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)

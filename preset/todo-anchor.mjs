@@ -19,7 +19,7 @@
  *     no open todo list yet, deliver one short advisory reminder per user task.
  */
 
-import { arbitrateStepNotice, clearStepNoticeSession } from './notice-bus.mjs?release=20261208-final'
+import { arbitrateStepNotice, clearStepNoticeSession } from './notice-bus.mjs?release=20261210-redteam'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'lean-todo-anchor'
@@ -276,6 +276,10 @@ export function apply(ctx, config = {}) {
       state.injected = false
       return
     }
+    if (event.type === 'plan/mode') {
+      if (typeof event.data?.active === 'boolean') state.planModeActive = event.data.active
+      return
+    }
     if (event.type === 'job/registered') {
       if (typeof event.data?.jobId === 'string' && event.data.jobId.length > 0) {
         state.activeJobs.add(event.data.jobId)
@@ -444,6 +448,24 @@ export function apply(ctx, config = {}) {
     observe(session, event, cold)
   })
 
+  const isInPlanMode = (agent, visible, state) => {
+    // 0.3.0-rc.1 `dsh-plan-mode` runs inside `isolate: { planMode: true }` and keeps
+    // `exit_plan_mode` visible for the whole session after first entry (for KV-cache
+    // stability). Resolve across preset isolation via `agentPresets.serviceFor` first,
+    // then direct `ctx.get('planMode')`, then durable `plan/mode` session events.
+    const presets = agent?.ctx?.get?.('agentPresets') ?? ctx.get?.('agentPresets')
+    const planService = (typeof presets?.serviceFor === 'function' ? presets.serviceFor(agent, 'planMode') : undefined)
+      ?? agent?.ctx?.get?.('planMode')
+      ?? ctx.get?.('planMode')
+    if (planService && typeof planService.get === 'function') {
+      const live = planService.get(agent)
+      return live !== undefined ? (live.pending ?? live.active) === true : false
+    }
+    if (typeof state?.planModeActive === 'boolean') return state.planModeActive
+    return visible instanceof Map ? visible.has('exit_plan_mode')
+      : typeof tools?.get === 'function' ? tools.get('exit_plan_mode', agent) !== undefined : false
+  }
+
   ctx.on('agent/pre-step', async ({ agent, step }, next) => {
     const visible = typeof tools?.view === 'function' ? tools.view(agent).visible : undefined
     const unavailable = visible instanceof Map ? !visible.has('todo_write')
@@ -455,19 +477,19 @@ export function apply(ctx, config = {}) {
       if (state !== undefined) Object.assign(state, freshState())
       return next()
     }
-    const inPlanMode = visible instanceof Map ? visible.has('exit_plan_mode')
-      : typeof tools?.get === 'function' ? tools.get('exit_plan_mode', agent) !== undefined : false
     const isSubagent = agent?.session?.header?.origin === 'subagent'
 
     const decision = await next()
+    if (decision?.kind !== 'enter') return decision
     // Mirror dsh-agent-instructions: never turn an empty step-1 enter wake into an unprompted LLM request.
     const incoming = Array.isArray(decision?.messages) ? decision.messages : []
-    if (decision.kind === 'enter' && step === 1 && incoming.length === 0) return decision
+    if (step === 1 && incoming.length === 0) return decision
     // A downstream compactor can commit a checkpoint inside this ordinary
     // pre-step. Pick the reminder after that boundary, before the first call.
     const state = stateOf(agent.session)
+    const inPlanMode = isInPlanMode(agent, visible, state)
     queue(state, step, { isSubagent, inPlanMode })
-    if (decision.kind !== 'enter' || state.pending === null) return decision
+    if (state.pending === null) return decision
     const notice = {
       id: state.pending.id,
       role: 'user',
@@ -487,7 +509,15 @@ export function apply(ctx, config = {}) {
         if (state.pending?.id === notice.id) state.pending = null
       },
     })
-    if (!accepted) return decision
+    if (!accepted) {
+      // Clear rejected advisory pending reminder so it never fires stale on the next step
+      // bypassing queue() guards (`inPlanMode`, `staleMinOpenItems`, `maxPerTurn`).
+      if (!isAnchor && state.pending?.id === notice.id) {
+        state.pending = null
+        state.injected = false
+      }
+      return decision
+    }
     // One injection per queued reminder: the committed message acknowledges it,
     // and a rejected or aborted step leaves it queued.
     state.injected = true
@@ -509,23 +539,31 @@ export function apply(ctx, config = {}) {
     const unavailable = visible instanceof Map ? !visible.has('todo_write')
       : typeof tools?.get === 'function' ? tools.get('todo_write', agent) === undefined : false
     if (unavailable) return
-    const inPlanMode = visible instanceof Map ? visible.has('exit_plan_mode')
-      : typeof tools?.get === 'function' ? tools.get('exit_plan_mode', agent) !== undefined : false
-    if (inPlanMode) return
-
     const state = stateOf(agent.session)
+    const inPlanMode = isInPlanMode(agent, visible, state)
+    if (inPlanMode) return
     if (state.closeoutNudged) return
-    if (state.lastToolStepPaused || state.activeJobs.size > 0) return
+    if (state.lastToolStepPaused) return
     if (state.workStepsSinceTodo < 1) return
     if (openTodos(state.todos).length === 0) return
+    if (state.activeJobs.size > 0) {
+      // 宿主重启会丢失内存任务。只在准备提醒时排除已消失的旧登记，查询失败则继续等待。
+      try {
+        if (!agent.id) return
+        const jobs = agent.ctx?.get?.('jobs') ?? ctx.get?.('jobs')
+        const list = jobs?.list?.(agent.id)
+        if (!Array.isArray(list) || list.some(job => state.activeJobs.has(job.id) && (job.status === 'running' || job.status === 'stopping'))) return
+        state.activeJobs.clear()
+      } catch { return }
+    }
 
-    state.closeoutNudged = true
     agent.inject({
       id: `lean-todo-closeout-${String(turn ?? 0)}-${++counter}`,
       role: 'user',
       content: [{ type: 'text', text: closeoutText(state.todos) }],
       source: { kind: NOTICE_SOURCE, form: 'notice', summary: 'todo closeout check' },
     })
+    state.closeoutNudged = true
   })
 
   ctx.on('session/disposed', (session) => {

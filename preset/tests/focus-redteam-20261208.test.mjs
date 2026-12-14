@@ -16,11 +16,11 @@ import {
   RECENT_COMMANDS_OPEN,
   USER_REQ_CLOSE,
   USER_REQ_OPEN,
-} from '../compaction-file-ledger-entry-20261209-audit.mjs'
-import { apply as applyFocusGuard } from '../focus-drift-guard-entry-20261209-audit.mjs'
+} from '../compaction-file-ledger-entry-20261214-redteam3.mjs'
+import { apply as applyFocusGuard } from '../focus-drift-guard-entry-20261214-redteam3.mjs'
 import { renderDynamicPluginIndex } from '../skill-search.mjs'
-import { capEffortLevel, isReadOnlySubagentTask } from '../subagent-model-router-entry-20261208-focus.mjs'
-import { apply as applyNormalizer, formatInvalidToolArgsNotice } from '../tool-call-normalizer-entry-20261209-audit.mjs'
+import { capEffortLevel, isReadOnlySubagentTask } from '../subagent-model-router-entry-20261213-redteam2.mjs'
+import { apply as applyNormalizer, formatInvalidToolArgsNotice } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
 import { loadEntryYaml } from './entry-schema.mjs'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
@@ -108,6 +108,8 @@ test('redteam focus-drift-guard: overthink breaker, serial-micro nudge, goal anc
       data: { content: [{ type: 'tool-call', name: 'edit', arguments: JSON.stringify({ file_path: `/repo/src/mod${i % 2}.js` }) }] },
     })
   }
+  emit(session, { seq: seq++, type: 'tool/call', data: { callId: 'done', name: 'edit', arguments: '{"file_path":"/repo/src/mod1.js"}' } })
+  emit(session, { seq: seq++, type: 'tool/result', data: { callId: 'done', isError: false } })
   const d3 = await preStep(agent, 22)
   assert.equal(d3.messages.length, 2)
   assert.match(d3.messages[1].content[0].text, /trigger="periodic-goal-anchor"/)
@@ -134,6 +136,7 @@ test('redteam compaction-state-ledger: preserves <user-requirements>, strips clo
     { seq: 10, type: 'tool/call', data: { callId: 'c3', name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) } },
     { seq: 11, type: 'tool/result', data: { callId: 'c3', isError: false } },
     { seq: 12, type: 'todo/write', data: { todos: [{ content: 'Finish audit', status: 'in_progress' }] } },
+    { seq: 13, type: 'tool/result', data: { callId: 'c2', isError: false } },
   ]
   const session = { header: { cwd: '/repo' }, ownEvents: () => events, isOwnSeq: () => true }
   const bigRegion = { messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(40000) }] }] }
@@ -244,13 +247,13 @@ test('redteam lean.patch.yml 20261208-focus wiring & resident grep/glob alignmen
   }
 
   const focus = plugins.find(r => r.id === 'focus-drift-guard')
-  assert.equal(focus.name, '@local/dsh-agent-preset-lean/focus-drift-guard-entry-20261209-audit.mjs')
+  assert.equal(focus.name, '@local/dsh-agent-preset-lean/focus-drift-guard-entry-20261214-redteam3.mjs')
   assert.equal(focus.config.overthinkChars, 3000)
   assert.equal(focus.config.goalAnchorInterval, 20)
   assert.equal(focus.config.maxPerTurn, 3)
 
   const router = plugins.find(r => r.id === 'subagent-model-router')
-  assert.equal(router.name, '@local/dsh-agent-preset-lean/subagent-model-router-entry-20261208-focus.mjs')
+  assert.equal(router.name, '@local/dsh-agent-preset-lean/subagent-model-router-entry-20261213-redteam2.mjs')
   assert.equal(router.config.readonlyReasoningEffort, 'medium')
 
   const todoAnchor = plugins.find(r => r.id === 'todo-anchor')
@@ -260,7 +263,7 @@ test('redteam lean.patch.yml 20261208-focus wiring & resident grep/glob alignmen
   assert.equal(todoAnchor.config.closeoutGate, true)
 
   const ledger = plugins.find(r => r.id === 'compaction-file-ledger')
-  assert.equal(ledger.name, '@local/dsh-agent-preset-lean/compaction-file-ledger-entry-20261209-audit.mjs')
+  assert.equal(ledger.name, '@local/dsh-agent-preset-lean/compaction-file-ledger-entry-20261214-redteam3.mjs')
   assert.equal(ledger.config.maxChars, 4800)
 
   // R4: dead observation-contract row removed & lean.patch.yml stays lean (< 450 lines)

@@ -18,9 +18,12 @@
 const FRAME_KEY = Symbol.for('@local/dsh-agent-preset-lean/notice-bus.frame')
 
 const attachFrame = (decision, frame) => {
+  // Symbol keys stay invisible to Object.keys() and JSON.stringify(), while
+  // enumerable: true ensures `{ ...decision }` / `Object.assign({}, decision)`
+  // in sibling `agent/pre-step` hooks preserves the arbitration frame intact.
   Object.defineProperty(decision, FRAME_KEY, {
     value: frame,
-    enumerable: false,
+    enumerable: true,
     configurable: true,
     writable: true,
   })

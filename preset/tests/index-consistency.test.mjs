@@ -1,16 +1,15 @@
 // Gateway family↔composition consistency guard (2026-09-22).
-// The gateway description is the only family index now; it must not promise
-// disabled MCP rows or names removed from the host catalog.
+// 常驻说明负责路由，当前注册表生成家族清单；两者都不能误报不可用的工具。
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { access, readFile } from 'node:fs/promises'
+import { access } from 'node:fs/promises'
 import { loadEntryYaml } from './entry-schema.mjs'
 import { apply as gateway } from '../tool-gateway.mjs'
+import { renderDynamicPluginIndex } from '../skill-search.mjs'
 
 const allRows = (rows) => rows.flatMap(row => (row.config && Array.isArray(row.config) ? allRows(row.config) : [row]))
 let gatewayTool
 gateway({ tools: { register: value => { gatewayTool = value } } })
-const indexText = gatewayTool.description
 
 // MCP servers lean.patch.yml can expose, with their ENABLED state as mounted.
 const patch = await loadEntryYaml()
@@ -20,6 +19,10 @@ for (const row of presetRows) {
   if (row.name !== '@deepseek-ai/dsh-mcp-client') continue
   mcpServers.set(row.config.serverName, row.disabled !== true)
 }
+const disabledInProfile = new Set(await profileDisabledServers())
+const activeToolNames = ['cordis_inspect', ...[...mcpServers].filter(([s, enabled]) => enabled && !disabledInProfile.has(s)).map(([s]) => `mcp__${s}__sample`)]
+const indexFor = names => renderDynamicPluginIndex({ tools: { view: () => ({ registrations: new Map(names.map(name => [name, { definition: { name } }])) }) } }, {})
+const indexText = `${gatewayTool.description}\n${indexFor(activeToolNames)}`
 
 // Never-registered / renamed names. Their presence in the index is the bug.
 // 20261017-audit-p0: terminal_open/send/read/signal/close/list are real in
@@ -84,7 +87,7 @@ test('every local preset entry referenced by lean.patch.yml exists', async () =>
 // disabled the browser-use provider in the profile, so a preset-only scan would
 // miss the very case this guard exists for. The profile file is optional: the
 // check still runs on machines that only carry the preset.
-const profileDisabledServers = async () => {
+async function profileDisabledServers() {
   const { readFile } = await import('node:fs/promises')
   const { existsSync } = await import('node:fs')
   const { homedir } = await import('node:os')
@@ -113,15 +116,15 @@ test('the gateway family index targets the enabled Playwright MCP server', async
 })
 
 test('the gateway family index never advertises a disabled MCP server', async () => {
-  const { readFile } = await import('node:fs/promises')
-  const source = await readFile(new URL('../tool-gateway.mjs', import.meta.url), 'utf8')
   const disabledServers = [
     ...presetRows.filter(entry => entry.name === '@deepseek-ai/dsh-mcp-client' && entry.disabled === true)
       .map(entry => entry.config.serverName),
     ...(await profileDisabledServers()),
   ]
   for (const server of disabledServers) {
-    assert.ok(!source.includes(`mcp__${server}__`), `gateway index still promises disabled server ${server}`)
+    assert.ok(!indexText.includes(`mcp__${server}__`), `gateway index still promises disabled server ${server}`)
   }
-  assert.ok(source.includes('mcp__playwright-persist__'), 'gateway index must name the mounted Playwright family')
+  assert.ok(indexText.includes('mcp__playwright-persist__'), 'live index must name the mounted Playwright family')
+  const withoutBrowser = indexFor(activeToolNames.filter(n => !n.startsWith('mcp__playwright-persist__')))
+  assert.ok(!`${gatewayTool.description}\n${withoutBrowser}`.includes('mcp__playwright-persist__'))
 })

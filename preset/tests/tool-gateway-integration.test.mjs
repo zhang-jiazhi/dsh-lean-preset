@@ -96,7 +96,7 @@ test('native gateway error paths preserve recovery hints without replaying a too
     calls: [{ id: 'hint-test', name, arguments: JSON.stringify(args) }],
     signal: new AbortController().signal,
   })).results[0].result
-  const hint = /Hint: locate the path before reading again/
+  const hint = /Hint: use `glob` to locate the file before reading again/
   const direct = await run('read', {})
   assert.equal(direct.error?.info?.code, 'FS_NOT_FOUND')
   assert.match(direct.content.at(-1).text, hint)

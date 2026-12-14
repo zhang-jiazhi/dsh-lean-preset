@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { apply as bootstrap } from '../tool-bootstrap.mjs'
 
+import { loadEntryYaml } from './entry-schema.mjs'
 import { runtime } from './runtime-helper.mjs'
 const { Session, SESSION_FORMAT_VERSION } = await runtime('@deepseek-ai/dsh-session')
 const resident = ['bash', 'read', 'write', 'edit', 'glob', 'grep', 'todo_write', 'ask_user_question', 'exit_plan_mode']
@@ -43,6 +44,20 @@ const fixture = (overrides = {}) => {
 const TEAM_EXPECTED = ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update', 'wait_agent', 'send_message', 'list_agents', 'interrupt_agent']
 const sorted = names => [...names].sort()
 const promotedParent = () => { const s = fresh(); toolCall(s); return s }
+
+test('catalog refresh warnings report the error even after a different warning and coalesce repeats', async () => {
+  const hooks = new Map(), warnings = [], agent = { session: fresh() }
+  let failed = false
+  const agents = { list: () => [agent], get() { if (failed) throw new Error('roster unavailable'); return agent } }
+  bootstrap({ on: (name, fn) => hooks.set(name, fn), get: k => k === 'agents' ? agents : undefined, logger: { warn: text => warnings.push(text) } })
+  hooks.get('agent/created')({ agent })
+  failed = true
+  for (let i = 0; i < 2; i++) {
+    hooks.get('tools/change')()
+    await Promise.resolve()
+  }
+  assert.equal(warnings.filter(w => /tools\/change sync failed: .*roster unavailable/.test(w)).length, 1)
+})
 
 // Use the actual durable fork/restore boundary rather than firstLiveSeq.
 test('fork starts with two tools despite parent promotion', async () => {
@@ -210,6 +225,19 @@ test('plan and policy contexts survive restricted assembly', async () => {
   const a = await fixture().assembly(fresh())
   assert.deepEqual(a.sections.map(i => i.name), ['deployment:persona-prefix', 'plan:policy'])
   assert.deepEqual(a.contexts.map(i => i.name), ['sandbox:policy'])
+})
+test('LEAN 0.3.0 preset retains runtime directory, host and policy contexts', async () => {
+  const patch = await loadEntryYaml()
+  const preset = patch.flatMap(row => row.insert ?? []).find(row => row.id === 'preset-lean')
+  const { keptContextSources } = preset.config.plugins.find(entry => entry.id === 'tool-bootstrap').config
+  const names = ['working-directory:current', 'tool-exec-host:current', 'subagent:delegation', 'approval:policy', 'sandbox:policy']
+  const f = fixture({ keptContextSources })
+  const assembly = await f.hooks.get('system-prompt/assemble')(null, { agent: { session: fresh() } }, async () => ({
+    tools: catalog,
+    sections: [],
+    contexts: [...names, 'memory:snapshot'].map(name => ({ name, text: `fixture: ${name}` })),
+  }))
+  assert.deepEqual(assembly.contexts.map(context => context.name), names)
 })
 // --- Agent Team explicit-request routing (2026-09-13) -------------------------
 // Regression: a prompt that explicitly names the Agent Team subagent must expose

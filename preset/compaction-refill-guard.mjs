@@ -88,6 +88,7 @@ export function apply(ctx) {
     const operation = operations.get(agent.session)
     if (!operation) return original(start, end, agent, signal)
     const state = stateFor(agent.session)
+    if (state.blocked) throw state.blocked
     const rapid = state.compacted && state.batches < MIN_TOOL_BATCHES ? state.rapid + 1 : 0
     if (!operation.recorded && rapid >= RAPID_REFILL_LIMIT) {
       state.blocked = new RapidRefillError()

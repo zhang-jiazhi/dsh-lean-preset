@@ -59,7 +59,7 @@ test('ssh-remote: powershell uses a UTF-16LE base64 -EncodedCommand', () => {
   assert.match(encoded, /^[A-Za-z0-9+/]+=*$/, 'payload must be pure base64')
   assert.equal(inv.stdin.data, '', 'the encoded form carries no stdin payload')
   const decoded = Buffer.from(encoded, 'base64').toString('utf16le')
-  assert.ok(decoded.includes("Set-Location -LiteralPath 'C:\\Users\\z'"))
+  assert.ok(decoded.includes("Set-Location -LiteralPath 'C:\\Users\\z' -ErrorAction Stop"))
   assert.ok(decoded.includes('中文'), 'non-ASCII survives the encoding round trip')
 })
 
@@ -118,6 +118,33 @@ test('ssh-remote: registers an `ssh` tool whose execute reports exit code withou
   assert.equal(captured[0].stdio.stdout.maxBytes, 4 * 1024 * 1024)
 })
 
+test('ssh-remote: preserves a signal exit and does not turn it into exit code 0', async () => {
+  const captured = []
+  const { ctx, registered } = fakeCtx({ captured })
+  ctx.subprocess.spawn = spec => {
+    captured.push(spec)
+    return {
+      collected: {
+        stdout: { readFrom: () => ({ text: '' }) },
+        stderr: { readFrom: () => ({ text: '' }) },
+      },
+      done: Promise.resolve({ exitCode: null, signal: 'SIGTERM' }),
+    }
+  }
+  apply(ctx, {})
+  const result = await registered[0].execute({ host: 'h', script: 'exit 0' }, {})
+  assert.match(result.text, /\[exit: signal SIGTERM;/)
+  assert.match(result.text, /\[signal: SIGTERM\]/)
+  assert.doesNotMatch(result.text, /exit code: 0/)
+})
+
+test('ssh-remote: middleTruncate enforces a UTF-8 byte budget', () => {
+  const cut = middleTruncate('文'.repeat(5_900), 6_000, '/tmp/out')
+  assert.ok(Buffer.byteLength(cut, 'utf8') <= 6_000)
+  assert.match(cut, /bytes omitted/)
+  assert.doesNotMatch(cut, /\uFFFD/)
+})
+
 test('ssh-remote: rejects an empty host or script before spawning', async () => {
   const { ctx, registered, captured } = fakeCtx()
   apply(ctx, {})
@@ -158,6 +185,35 @@ test('ssh-remote: CLIXML progress noise becomes empty and error records become t
   assert.equal(cleanClixml('plain error\n'), 'plain error\n')
 })
 
+test('ssh-remote: literal CLIXML markers and errors outside progress envelopes survive', async () => {
+  const xml = '#< CLIXML\r\n<Objs><Obj S="progress"><MS /></Obj></Objs>'
+  for (const shell of ['posix', 'powershell']) {
+    const stderr = `log: #< CLIXML\n${xml}\r\nparse error near line 12\n`
+    const { ctx, registered } = fakeCtx({ stderr, exitCode: 1 })
+    apply(ctx)
+    const { text } = await registered[0].execute({ host: 'h', script: 'build', shell }, {})
+    assert.match(text, /log: #< CLIXML/)
+    assert.match(text, /parse error near line 12/)
+    assert.equal(text.includes(xml), shell === 'posix')
+  }
+  assert.equal(cleanClixml('#< CLIXML\nfatal: incomplete log'), '#< CLIXML\nfatal: incomplete log')
+  assert.equal(cleanClixml('#< CLIXML\n<Objs><S S="Warning">slow</S></Objs>\nactual error').includes('slow'), true)
+})
+
+test('ssh-remote: log excerpts do not create watchdog outcomes', async () => {
+  const marker = '[remote watchdog: killed the process tree after 8000 ms]'
+  for (const [shell, exitCode, timeoutMs, stdout, confirmed] of [
+    ['posix', 0, 10000, `doc: ${marker}`, false], ['posix', 137, 10000, marker, false],
+    ['powershell', 137, 2000, marker, false], ['powershell', 0, 10000, marker, false],
+    ['powershell', 137, 10000, `doc: ${marker}`, false], ['powershell', 137, 10000, `${marker}\r\n`, true],
+  ]) {
+    const { ctx, registered } = fakeCtx({ stdout, exitCode })
+    apply(ctx)
+    const { text } = await registered[0].execute({ host: 'h', script: 'build', shell, timeoutMs }, {})
+    assert.equal(text.includes('the remote program was killed'), confirmed, text)
+  }
+})
+
 test('ssh-remote: posix watchdog runs the script under timeout(1) and keeps it off argv', () => {
   const inv = buildInvocation('ssh', { host: 'h', script: 'sleep 999\necho done', shell: 'posix', remoteTimeoutMs: 3_500 })
   assert.equal(inv.argv.at(-2), '-c', 'watchdog is a bash -c program')
@@ -196,4 +252,27 @@ test('ssh-remote: without a remote deadline the invocation stays minimal', () =>
   const ps = buildInvocation('ssh', { host: 'w', script: 'ls', shell: 'powershell' })
   const program = Buffer.from(ps.argv.at(-1), 'base64').toString('utf16le')
   assert.ok(!program.includes('Start-Process'), 'no watchdog wrapper when no deadline is given')
+})
+
+test('ssh-remote: separates caller abort from timeout, avoids POSIX 137 false positive, and uses live workingDirectory', async () => {
+  const { ctx, registered, captured } = fakeCtx({ exitCode: 137, stdout: 'child died\n' })
+  ctx.get = key => key === 'workingDirectory' ? { get: () => '/live/workdir' } : undefined
+  apply(ctx, { timeoutMs: 10_000 })
+  const tool = registered[0]
+
+  // 1) POSIX exit 137 without explicit [remote watchdog: marker must NOT claim watchdog kill; uses live cwd
+  const r137 = await tool.execute(
+    { host: 'h', script: 'kill -9 $$', shell: 'posix' },
+    { agent: { session: { header: { cwd: '/stale/workdir' } } } },
+  )
+  assert.equal(captured[0].cwd, '/live/workdir')
+  assert.match(r137.text, /\[exit code: 137;/)
+  assert.doesNotMatch(r137.text, /\[remote watchdog:/)
+
+  // 2) Caller abort reports [aborted: caller signal], NOT [timeout: ...]
+  const abortCtrl = new AbortController()
+  abortCtrl.abort(new Error('user cancelled'))
+  const rAbort = await tool.execute({ host: 'h', script: 'sleep 10' }, { signal: abortCtrl.signal })
+  assert.match(rAbort.text, /\[aborted: caller signal\]/)
+  assert.doesNotMatch(rAbort.text, /\[timeout:/)
 })

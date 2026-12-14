@@ -24,14 +24,19 @@
  * It deliberately does NOT rewrite paths that merely contain `~` after a
  * prefix (`project/~/...`): that is a malformed path, not a home reference.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { stripTypeScriptTypes } from 'node:module'
 import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
-import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261208-parallel'
-import { bashRuleGuardReason } from './bash-rule-guard.mjs?release=20261208-redteam-fix'
-import { compactBrowserSnapshotText, isBrowserSnapshotTool } from './browser-compact.mjs?release=20261209-audit'
-import { findClosestSnippetFromFile, quickSyntaxCheck } from './edit-recovery.mjs?release=20261208-ergo'
+import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261213-redteam2'
+import { planNativeBashInspection } from './bash-native-inspection.mjs'
+import { createProgramBashFeedback } from './program-bash-feedback.mjs?release=20261214-redteam3'
+import { isCheck } from './session-evidence.mjs?release=20261214-redteam3'
+import { commandStatus } from './bash-command-outcome.mjs?release=20261214-redteam3'
+import { bashRuleGuardReason, latestHumanText } from './bash-rule-guard.mjs?release=20261214-redteam3'
+import { compactBrowserSnapshotText, isBrowserSnapshotTool } from './browser-compact.mjs?release=20261214-redteam3'
+import { findClosestSnippetFromFile, quickSyntaxCheck } from './edit-recovery.mjs?release=20261214-redteam3'
 export { bashRuleGuardReason, compactBrowserSnapshotText, findClosestSnippetFromFile, quickSyntaxCheck }
 
 export const name = 'lean-tool-call-normalizer'
@@ -73,7 +78,7 @@ const strictlyWider = (requested, effective) => {
 }
 
 /** Pure argument normalizer, exported for regression tests. */
-export function normalizeToolArguments(name, args, effectiveMode) {
+export function normalizeToolArguments(name, args, effectiveMode, options = {}) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return args
   let next = args
   const mutate = () => {
@@ -83,6 +88,16 @@ export function normalizeToolArguments(name, args, effectiveMode) {
   if (name === 'bash') {
     const normalized = mutate()
     if (!nonEmpty(normalized.description)) normalized.description = defaultDescription(normalized.command)
+  }
+  // 空理由单独出现时没有提权请求。显式请求仍交由宿主校验，除非当前模式已足够。
+  if (name === 'run_code' && typeof args.justification === 'string' && !nonEmpty(args.justification)) {
+    if (args.sandbox_permissions === undefined) delete mutate().justification
+    else if (SANDBOX_PERMISSIONS.has(args.sandbox_permissions) && Object.hasOwn(SANDBOX_MODE_RANK, effectiveMode)
+      && !strictlyWider(args.sandbox_permissions, effectiveMode)) {
+      const normalized = mutate()
+      delete normalized.sandbox_permissions
+      delete normalized.justification
+    }
   }
   if (ESCALATION_TOOLS.has(name)) {
     const normalized = mutate()
@@ -121,12 +136,14 @@ export function normalizeToolArguments(name, args, effectiveMode) {
   if (name === 'team_task_list' && nonEmpty(next.owner) && next.unowned === false) {
     delete mutate().unowned
   }
-  for (const field of PATH_FIELDS[name] ?? []) {
-    if (typeof next[field] === 'string') {
-      const expanded = expandHome(next[field])
-      if (expanded !== next[field]) {
-        const normalized = mutate()
-        normalized[field] = expanded
+  if (options?.expandHomePaths !== false) {
+    for (const field of PATH_FIELDS[name] ?? []) {
+      if (typeof next[field] === 'string') {
+        const expanded = expandHome(next[field])
+        if (expanded !== next[field]) {
+          const normalized = mutate()
+          normalized[field] = expanded
+        }
       }
     }
   }
@@ -156,7 +173,7 @@ const FILE_EDIT_CODE_HINTS = new Map([
   ['FS_STALE_VERSION', FILE_EDIT_HINTS[1][1]],
   ['FS_EDIT_NOT_FOUND', FILE_EDIT_HINTS[2][1]],
   ['FS_PATCH_MISMATCH', PATCH_MISMATCH_HINT],
-  ['FS_AMBIGUOUS_EDIT', FILE_EDIT_HINTS[2][1]],
+  ['FS_AMBIGUOUS_EDIT', 'Hint: include unique surrounding lines in both strings. Use replace_all only when every occurrence should change.'],
 ])
 
 const resultText = (result) => {
@@ -167,7 +184,7 @@ const resultText = (result) => {
   return parts.join('\n')
 }
 
-const editHintFor = (result, exec) => {
+const editHintFor = (result) => {
   if (result?.isError !== true && result?.error === undefined) return undefined
   const code = result?.error?.info?.code ?? result?.error?.code
   let baseHint
@@ -178,22 +195,9 @@ const editHintFor = (result, exec) => {
   if (baseHint === undefined) {
     baseHint = FILE_EDIT_HINTS.find(([pattern]) => pattern.test(text))?.[1]
   }
-  // Attach closest numbered lines for native `edit` not-found failures so the model can retry without an extra `read`.
-  const isNotFound = code === 'FS_EDIT_NOT_FOUND' || /old_string was not found/i.test(text)
-  if (exec?.name === 'edit' && isNotFound && !text.includes('Closest lines in file:')) {
-    const rawPath = exec?.arguments?.file_path
-    const oldStr = exec?.arguments?.old_string
-    if (typeof rawPath === 'string' && rawPath.length > 0 && typeof oldStr === 'string' && oldStr.length > 0) {
-      const cwd = exec?.agent?.session?.header?.cwd
-      const expanded = expandHome(rawPath.trim())
-      const absPath = isAbsolute(expanded) ? expanded : (typeof cwd === 'string' && cwd.length > 0 ? resolve(cwd, expanded) : expanded)
-      const snippet = findClosestSnippetFromFile(absPath, oldStr)
-      if (snippet !== null) {
-        const block = `Closest lines in file:\n${snippet}`
-        return baseHint ? `${baseHint}\n${block}` : block
-      }
-    }
-  }
+  // Never read disk directly via `node:fs` here: doing so would bypass `read`
+  // pre-execute policies, guards, approval, and virtual/remote filesystems.
+  // Pipeline-governed post-failure excerpts are supplied by `edit-failure-context.mjs`.
   return baseHint
 }
 
@@ -272,7 +276,7 @@ const subagentHintFor = (toolName, result) => {
 // second-largest failure group at 17/84, almost all FS_NOT_FOUND on paths the
 // model had guessed. The bare "not found" invites another guess; naming the
 // search tools turns it into one locate-then-read step.
-const READ_MISSING_HINT = 'Hint: locate the path before reading again — use bash `rg --files` / `find` / `ls` (or tool_gateway action="call" name="glob") instead of guessing another filename.'
+const READ_MISSING_HINT = 'Hint: use `glob` to locate the file before reading again instead of guessing another filename.'
 
 const readHintFor = (result) => {
   if (result?.isError !== true && result?.error === undefined) return undefined
@@ -281,6 +285,38 @@ const readHintFor = (result) => {
   const text = resultText(result)
   if (!/cannot read .*(?:not found|ENOENT)|\bENOENT\b|no such file/i.test(text)) return undefined
   return READ_MISSING_HINT
+}
+
+// 只在宿主报告程序异常后解析原始输入。只返回数字位置，不运行代码或复制源码及堆栈。
+const programLocation = (code, message) => {
+  if (typeof code !== 'string' || code.length > 65536 || !/^code run failed \(exception\): (?:SyntaxError: |Expected |Unexpected |Expression expected|Unterminated |Invalid (?:token|character))/i.test(message)) return undefined
+  try {
+    stripTypeScriptTypes(code, { mode: 'strip' })
+  } catch (error) {
+    if (error?.code !== 'ERR_INVALID_TYPESCRIPT_SYNTAX') return undefined
+    const line = /^:(\d+)\r?\n/.exec(error.stack)?.[1]
+    if (line) return `Hint: TypeScript parse error near line ${line} of this run_code input. Check preceding quotes and delimiters. Send a complete, short program.`
+  }
+  return undefined
+}
+
+const inputHintFor = (exec, result) => {
+  if (result?.isError !== true) return undefined
+  const message = result.error?.message ?? contentText(result.content).replace(/^Error: /, '')
+  if (exec.name === 'run_code') return programLocation(exec.arguments?.code, message)
+  if (exec.name === 'read' && /^(?:invalid arguments: )?(?:offset|limit) must be (?:a positive integer|less than or equal to)/.test(message)) {
+    const { offset = 1, limit } = exec.arguments ?? {}
+    const range = Number.isSafeInteger(offset) && Number.isSafeInteger(limit) ? ` Received offset=${offset}, limit=${limit}.` : ''
+    return `Hint:${range} Check all ranges before dispatch. Use integers 1 <= start <= end, offset=start, limit=end-start+1. Split long ranges into pages. Check prior writes before retrying.`
+  }
+  if (exec.name === 'grep' && /^(?:invalid arguments: )?grep pattern rejected by ripgrep:/.test(message)) {
+    const backspace = typeof exec.arguments?.pattern === 'string' && exec.arguments.pattern.includes('\b')
+    return `Hint: ${backspace ? 'Pattern contains a backspace (U+0008). ' : ''}Check regex groups and escaping. In run_code use String.raw\`\\bword\\b\` to preserve backslashes.`
+  }
+  if (exec.name === 'multi_edit' && typeof exec.arguments?.edits === 'string' && /edits.*must be a non-empty array/.test(message)) {
+    return 'Hint: pass edits as a JSON array of objects, not a string. Do not stringify the array.'
+  }
+  return undefined
 }
 
 const BASH_TRUNCATED_MARKER = '[lean output truncated:'
@@ -341,7 +377,7 @@ const utf8Suffix = (buf, maxBytes) => {
  */
 export function truncateToolOutput(text, maxBytes, options = {}) {
   if (typeof text !== 'string' || !Number.isSafeInteger(maxBytes) || maxBytes < 512) return { text, truncated: false }
-  if (text.includes(BASH_TRUNCATED_MARKER)) return { text, truncated: false }
+  // 旧日志可能自带截断标记。按实际字节数保证幂等，不靠内容猜测。
   const buf = Buffer.from(text, 'utf8')
   if (buf.length <= maxBytes) return { text, truncated: false }
   const prefix = typeof options.filePrefix === 'string' && /^[a-z0-9_-]+$/i.test(options.filePrefix)
@@ -377,15 +413,28 @@ export function truncateToolOutput(text, maxBytes, options = {}) {
   return { text: truncatedText, truncated: true, savedPath, sensitive, originalBytes: buf.length }
 }
 
-export const truncateBashOutput = (text, maxBytes, options = {}) =>
-  truncateToolOutput(text, maxBytes, { filePrefix: 'dsh-bash-out', ...options })
+export function truncateBashOutput(text, maxBytes, options = {}) {
+  const base = truncateToolOutput(text, maxBytes, { filePrefix: 'dsh-bash-out', ...options })
+  // 只在原日志已安全落盘时折叠；不新增磁盘保留，不重写已经缓存的会话消息。
+  if (!base.savedPath || base.originalBytes > 1024 * 1024 || !isCheck(options.command) || commandStatus(false, options.outcome) !== 'ok') return base
+  const kept = []; let omitted = 0
+  for (const line of text.split('\n')) {
+    if (/^\s*(?:✔ |✓ |ok \d+ - )/u.test(line) && !/\s#\s*(?:skip|todo)\b|\b(?:warn(?:ing)?|error|failed):/iu.test(line)) omitted++
+    else kept.push(line)
+  }
+  if (omitted < 16) return base
+  const concise = `${BASH_TRUNCATED_MARKER} ${omitted} passing test rows folded; captured output saved to ${base.savedPath}]\n${kept.join('\n')}`
+  return Buffer.byteLength(concise) <= Math.min(3072, maxBytes / 2) ? { ...base, text: concise } : base
+}
 
-const truncateContentBlocks = (blocks, maxBytes, filePrefix = 'dsh-tool-out') => {
+const truncateContentBlocks = (blocks, maxBytes, filePrefix = 'dsh-tool-out', bash, extraOptions = {}) => {
   if (!Array.isArray(blocks) || !Number.isSafeInteger(maxBytes) || maxBytes < 512) return { blocks, truncated: false }
   const textBlocks = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string')
   if (textBlocks.length === 0) return { blocks, truncated: false }
   const combined = textBlocks.map(block => block.text).join('\n')
-  const { text, truncated } = truncateToolOutput(combined, maxBytes, { filePrefix })
+  const { text, truncated } = bash
+    ? truncateBashOutput(combined, maxBytes, { ...bash, ...extraOptions })
+    : truncateToolOutput(combined, maxBytes, { filePrefix, ...extraOptions })
   if (!truncated) return { blocks, truncated: false }
   const nonText = blocks.filter(block => !(block?.type === 'text' && typeof block.text === 'string'))
   return { blocks: [{ type: 'text', text }, ...nonText], truncated: true }
@@ -428,7 +477,10 @@ export function apply(ctx, config = {}) {
   }
   const normalizeExec = (exec) => {
     if (exec !== null && typeof exec === 'object' && exec.arguments !== null && typeof exec.arguments === 'object') {
-      const normalized = normalizeToolArguments(exec.name, exec.arguments, effectiveModeOf(exec))
+      // Never expand `~` with local `os.homedir()` when targeting a remote execution host.
+      const normalized = normalizeToolArguments(exec.name, exec.arguments, effectiveModeOf(exec), {
+        expandHomePaths: exec.host === undefined,
+      })
       if (normalized !== exec.arguments) exec.arguments = normalized
     }
   }
@@ -456,10 +508,29 @@ export function apply(ctx, config = {}) {
     }
     return cache
   }
+  const liveCwdFor = (exec) => {
+    const session = exec?.agent?.session
+    try {
+      const wd = ctx.get?.('workingDirectory')
+      if (wd && typeof wd.get === 'function' && session) {
+        const dir = wd.get(session)
+        if (typeof dir === 'string' && dir.length > 0) return dir
+      }
+    } catch { /* fall back to session.header.cwd */ }
+    return session?.header?.cwd
+  }
+  const hostScopeOf = (exec) => (exec?.host !== undefined ? `host:${String(exec.host.id ?? 'remote')}` : 'local')
   const resolveSessionPath = (exec, rawPath) => {
-    const cwd = exec?.agent?.session?.header?.cwd
-    const expanded = expandHome(String(rawPath ?? '').trim())
-    if (!expanded) return ''
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return ''
+    if (exec?.host !== undefined) {
+      const remoteCwd = typeof exec.host.cwd === 'string' && exec.host.cwd.length > 0 ? exec.host.cwd : undefined
+      if (rawPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(rawPath) || rawPath.startsWith('\\\\') || rawPath === '~' || rawPath.startsWith('~/')) {
+        return rawPath
+      }
+      return remoteCwd ? `${remoteCwd.replace(/[\\/]+$/, '')}/${rawPath}` : rawPath
+    }
+    const cwd = liveCwdFor(exec)
+    const expanded = expandHome(rawPath)
     return isAbsolute(expanded) ? expanded : (typeof cwd === 'string' && cwd.length > 0 ? resolve(cwd, expanded) : expanded)
   }
   if (dedupeRecentReads) {
@@ -482,23 +553,75 @@ export function apply(ctx, config = {}) {
     if (toolName === 'bash') return { limit: maxBashInlineBytes, prefix: 'dsh-bash-out' }
     if (toolName === 'web_fetch') return { limit: maxWebFetchInlineBytes, prefix: 'dsh-webfetch-out' }
     if (typeof toolName === 'string' && toolName.startsWith('mcp__')) {
+      // `mcp__rea__binary_session` has dedicated status projection (`projectReaStatus`)
+      // and `full_output: true` contract; pre-truncating here causes double-spills and
+      // breaks `full_output: true`.
+      if (toolName === 'mcp__rea__binary_session') return { limit: 0, prefix: 'dsh-mcp-out' }
       return { limit: maxMcpInlineBytes, prefix: 'dsh-mcp-out' }
     }
     if (toolName === 'tool_gateway') {
-      // 批量 calls[] 不跨子调用腰斩，防止吞掉中间子结果或破坏聚合 JSON。
-      if (Array.isArray(exec?.arguments?.calls)) return { limit: 0, prefix: 'dsh-mcp-out' }
+      // Only cap single `action="call"` results when `full_output !== true`:
+      // never chop structured `describe`/`list`/`search` JSON schemas, `calls[]` batches,
+      // or explicit `full_output: true` status responses.
+      if (exec?.arguments?.action !== 'call' || Array.isArray(exec?.arguments?.calls) || exec?.arguments?.full_output === true) {
+        return { limit: 0, prefix: 'dsh-mcp-out' }
+      }
       return { limit: maxMcpInlineBytes, prefix: 'dsh-mcp-out' }
     }
     return { limit: 0, prefix: 'dsh-tool-out' }
   }
+  const isProgramDataCall = exec => exec?.parent !== undefined
+    && (exec.name === 'tool_gateway' || (typeof exec.name === 'string' && exec.name.startsWith('mcp__')))
   const filterKey = Symbol.for('cordis.filter')
-  const reasonFor = (receiver, exec) => {
-    if (!guardEnabled || exec?.name !== 'bash' || !exec.agent) return undefined
+  const ownsBash = (receiver, exec) => {
+    if (exec?.name !== 'bash' || !exec.agent) return false
     const filter = receiver?.[filterKey]
     // Cordis' live dispatch carrier follows standing-preset bindings, custom
     // preset names and inherited children. Do not register a global guard.
-    const owned = typeof filter === 'function' ? filter.call(receiver, ctx) : exec.agent.session?.header?.agentPreset === 'lean'
-    return owned ? bashRuleGuardReason(exec.arguments?.command, exec.agent.session, config) : undefined
+    return typeof filter === 'function' ? filter.call(receiver, ctx) : exec.agent.session?.header?.agentPreset === 'lean'
+  }
+  const reasonFor = (receiver, exec) => guardEnabled && ownsBash(receiver, exec)
+    ? bashRuleGuardReason(exec.arguments?.command, exec.agent.session, config) : undefined
+  const routed = new WeakMap()
+  const programBashFeedback = createProgramBashFeedback()
+  if (config?.guideNativeBashInspection === true) {
+    ctx.on('session/event', (session, event) => {
+      if (event?.type === 'turn/start') routed.delete(session)
+    })
+  }
+  const nativePlanFor = (receiver, exec) => {
+    if (config?.guideNativeBashInspection !== true || !ownsBash(receiver, exec)
+      || !exec.agent.session || typeof exec.callId !== 'string' || exec.rootCallId !== exec.callId || exec.parent !== undefined
+      || !Array.isArray(exec.toolStep?.declarations)) return undefined
+    const plan = planNativeBashInspection(exec.arguments)
+    // 只引导到本步同执行位置声明的工具，不查全局注册表或偷偷代执行（与 program-bash-feedback 一致把缺省 host 视为 bound）。
+    const bashHost = exec.definition?.host ?? 'bound'
+    if (!plan || !exec.toolStep.declarations.some(d => d.name === plan.tool && (d.host ?? 'bound') === bashHost)) return undefined
+    return plan
+  }
+  // 分流是选用建议，不是权限限制。每轮每类至多一次纠偏，原生工具不适用时允许正常回退。
+  const redirectOnce = (receiver, exec) => {
+    const plan = nativePlanFor(receiver, exec)
+    if (!plan?.input) return undefined
+    const session = exec.agent.session
+    let seen = routed.get(session)
+    if (seen?.has(plan.tool)) return undefined
+    const human = latestHumanText(session)
+    if (human.includes(exec.arguments.command.trim())) return undefined
+    if (!seen) routed.set(session, seen = new Set())
+    seen.add(plan.tool)
+    return plan
+  }
+  const routeInfo = { name: 'LeanNativeInspectionRoute', code: 'LEAN_NATIVE_INSPECTION' }
+  const routeReason = plan => `Native file inspection: call ${plan.tool}(${JSON.stringify(plan.input)}) directly. No Bash command ran.`
+  const guided = new WeakMap()
+  const nativeHint = (session, tool) => {
+    if (!session || typeof session !== 'object') return undefined
+    let seen = guided.get(session)
+    if (seen === undefined) guided.set(session, seen = new Set())
+    if (seen.has(tool)) return undefined
+    seen.add(tool)
+    return `LEAN tool choice: for the next plain file ${tool === 'grep' ? 'search' : tool === 'glob' ? 'lookup' : 'preview'}, call \`${tool}\` directly. Preserve Bash when exact shell matching, formatting or pipelines matter.`
   }
   const guardInfo = { name: 'LeanRuleGuard', code: 'LEAN_RULE_GUARD' }
   const jobPollStates = new WeakMap()
@@ -532,6 +655,8 @@ export function apply(ctx, config = {}) {
     normalizeExec(exec)
     const reason = reasonFor(this, exec)
     if (reason !== undefined) return { kind: 'deny', reason, info: guardInfo }
+    const native = redirectOnce(this, exec)
+    if (native) return { kind: 'deny', reason: routeReason(native), info: routeInfo }
     return next()
   }, { prepend: true })
   ctx.on('tools/execute', async function (exec, next) {
@@ -539,12 +664,25 @@ export function apply(ctx, config = {}) {
     // Final same-scope backstop if a host/external policy short-circuited pre-execute.
     const reason = reasonFor(this, exec)
     if (reason !== undefined) return { isError: true, content: [{ type: 'text', text: reason }], error: { message: reason, info: guardInfo } }
+    if (exec?.name === 'run_code' && exec.parent === undefined) programBashFeedback.start(exec.token)
     const result = await next()
     let finalResult = result
     const { limit, prefix } = inlineLimitFor(exec)
-    if (limit > 0 && (result?.isError === true || result?.error !== undefined) && Array.isArray(result?.content)) {
-      const { blocks, truncated } = truncateContentBlocks(result.content, limit, prefix)
+    const nestedSpill = exec?.parent !== undefined ? { saveToFile: false } : {}
+    if (limit > 0 && !isProgramDataCall(exec)
+      && (result?.isError === true || result?.error !== undefined) && Array.isArray(result?.content)) {
+      const { blocks, truncated } = truncateContentBlocks(result.content, limit, prefix, undefined, nestedSpill)
       if (truncated) finalResult = { ...result, content: blocks }
+    }
+    const inputHint = inputHintFor(exec, finalResult)
+    if (inputHint) {
+      const guided = withHint(finalResult, inputHint)
+      // 官方程序绑定只传递 error.message。仅在该通道附加同一条有界提示，保留错误类型及元数据。
+      const error = guided.error
+      if (exec.parent && typeof error?.message === 'string' && !error.message.includes(inputHint)) {
+        return { ...guided, error: { ...error, message: `${error.message}\n${inputHint}` } }
+      }
+      return guided
     }
     let hint
     if (exec?.name === 'bash') hint = bashHintFor(finalResult)
@@ -552,7 +690,9 @@ export function apply(ctx, config = {}) {
     else if (exec?.name === 'read') hint = readHintFor(finalResult)
     else if (exec?.name === 'web_fetch') hint = webFetchHintFor(finalResult)
     else if (exec?.name === 'subagent' || exec?.name === 'subagent_fork') hint = subagentHintFor(exec.name, finalResult)
-    else if (['edit', 'multi_edit', 'write', 'str_replace_editor', 'apply_patch'].includes(exec?.name)) hint = editHintFor(finalResult, exec)
+    else if (['edit', 'multi_edit', 'write', 'str_replace_editor', 'apply_patch'].includes(exec?.name)) {
+      hint = editHintFor(finalResult)
+    }
     return withHint(finalResult, hint)
   })
   // Success-result content mutations MUST happen in `tools/post-execute`:
@@ -571,57 +711,68 @@ export function apply(ctx, config = {}) {
       if (cache) {
         cache.tick += 1
         if (WRITE_INVALIDATE_TOOLS.has(exec.name)) {
+          const scope = hostScopeOf(exec)
           const rawPath = exec.arguments?.file_path ?? exec.arguments?.path
           if (typeof rawPath === 'string' && rawPath.trim().length > 0) {
             const abs = resolveSessionPath(exec, rawPath)
+            const prefix = `${scope}|${abs}|`
             for (const key of cache.entries.keys()) {
-              if (key.startsWith(`${abs}|`)) cache.entries.delete(key)
+              if (key.startsWith(prefix)) cache.entries.delete(key)
             }
           } else {
-            cache.entries.clear()
+            const scopePrefix = `${scope}|`
+            for (const key of cache.entries.keys()) {
+              if (key.startsWith(scopePrefix)) cache.entries.delete(key)
+            }
           }
         } else if (exec.name === 'bash') {
           const cmd = exec.arguments?.command
           if (typeof cmd !== 'string' || !isReadOnlyBashCommand(cmd)) {
-            cache.entries.clear()
+            const scopePrefix = `${hostScopeOf(exec)}|`
+            for (const key of cache.entries.keys()) {
+              if (key.startsWith(scopePrefix)) cache.entries.delete(key)
+            }
           }
-        } else if (exec.name === 'read' && !Object.hasOwn(decision, 'value')) {
-          const abs = resolveSessionPath(exec, exec.arguments?.file_path)
+        } else if (exec.name === 'read' && !Object.hasOwn(decision, 'value') && exec.parent === undefined
+          && (exec.rootCallId === undefined || exec.rootCallId === exec.callId)) {
+          // 程序内部读到的内容可能从未 inspect；不能据此折叠模型首次可见的读取。
+          const reportedPath = typeof result?.value?.path === 'string' && result.value.path.trim().length > 0
+            ? result.value.path
+            : exec.arguments?.file_path
+          const abs = resolveSessionPath(exec, reportedPath)
           if (abs) {
-            try {
-              const st = statSync(abs)
-              if (st.isFile()) {
-                const offset = exec.arguments?.offset ?? exec.arguments?.start_line ?? ''
-                const limit = exec.arguments?.limit ?? exec.arguments?.end_line ?? ''
-                const key = `${abs}|${offset}|${limit}`
-                const prev = cache.entries.get(key)
-                const bytes = Buffer.byteLength(text, 'utf8')
-                cache.entries.set(key, { tick: cache.tick, mtimeMs: st.mtimeMs, size: st.size, bytes })
-                if (cache.entries.size > 64) {
-                  const oldest = cache.entries.keys().next().value
-                  if (oldest !== undefined) cache.entries.delete(oldest)
-                }
-                if (
-                  prev !== undefined
-                  && (cache.tick - prev.tick) <= dedupeWindow
-                  && prev.mtimeMs === st.mtimeMs
-                  && prev.size === st.size
-                  && bytes >= dedupeMinBytes
-                  && !text.includes('[lean: unchanged duplicate read')
-                ) {
-                  const preview = text.split('\n').slice(0, 15).join('\n')
-                  const notice = `${preview}\n\n... [lean: unchanged duplicate read (${bytes}B, identical mtime/size already returned ${cache.tick - prev.tick} tool call(s) ago). Reuse the copy already in context, or pass a different offset/limit to inspect another range.]`
-                  const nonText = baseContent.filter(b => !(b?.type === 'text' && typeof b.text === 'string'))
-                  return { ...decision, content: [{ type: 'text', text: notice }, ...nonText] }
-                }
-              }
-            } catch { /* fail open: return original read */ }
+            const offset = exec.arguments?.offset ?? exec.arguments?.start_line ?? ''
+            const limit = exec.arguments?.limit ?? exec.arguments?.end_line ?? ''
+            const key = `${hostScopeOf(exec)}|${abs}|${offset}|${limit}`
+            const prev = cache.entries.get(key)
+            const bytes = Buffer.byteLength(text, 'utf8')
+            if (bytes < dedupeMinBytes || text.includes('[lean: unchanged duplicate read')) {
+              cache.entries.delete(key)
+              return decision
+            }
+            const contentHash = createHash('sha256').update(text, 'utf8').digest('hex')
+            if (
+              prev !== undefined
+              && (cache.tick - prev.tick) <= dedupeWindow
+              && prev.contentHash === contentHash
+              && prev.bytes === bytes
+            ) {
+              const preview = utf8Prefix(Buffer.from(text.slice(0, 1024)), 768).split('\n', 15).join('\n')
+              const notice = `${preview}\n\n... [lean: unchanged duplicate read (${bytes}B, identical content already returned ${cache.tick - prev.tick} tool call(s) ago). Reuse the copy already in context, or pass a different offset/limit to inspect another range.]`
+              const nonText = baseContent.filter(b => !(b?.type === 'text' && typeof b.text === 'string'))
+              return { ...decision, content: [{ type: 'text', text: notice }, ...nonText] }
+            }
+            // 只以最后一次完整展示为基准，连续命中不延长折叠窗口。
+            cache.entries.delete(key)
+            cache.entries.set(key, { tick: cache.tick, contentHash, bytes })
+            if (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value)
           }
         }
       }
     }
 
     if (exec?.name === 'bash') {
+      if (exec.parent) programBashFeedback.observe(exec.parent.token, Object.hasOwn(decision, 'value') ? decision.value : result?.value)
       const valueKind = result?.value?.kind
       const isBackground = valueKind === undefined
         ? /^started background job\s+\S+$/i.test(text.trim())
@@ -631,18 +782,36 @@ export function apply(ctx, config = {}) {
         if (text.includes(BASH_BG_STARTED_HINT)) return decision
         return { ...decision, content: [...baseContent, { type: 'text', text: BASH_BG_STARTED_HINT }] }
       }
+      let blocks = baseContent
       if (maxBashInlineBytes > 0) {
-        const { blocks, truncated } = truncateContentBlocks(baseContent, maxBashInlineBytes, 'dsh-bash-out')
-        if (truncated) return { ...decision, content: blocks }
+        const spillOpt = exec.parent !== undefined ? { saveToFile: false } : {}
+        const projected = truncateContentBlocks(baseContent, maxBashInlineBytes, 'dsh-bash-out', { command: exec.arguments?.command, outcome: result?.value }, spillOpt)
+        if (projected.truncated) blocks = projected.blocks
       }
-      return decision
+      // Real `dsh-tool-bash` reports foreground timeout and interactive TTY failures with
+      // `isError: false`, so emit the recovery hints here in `tools/post-execute` as well.
+      const fgTimedOut = result?.value?.timedOut === true
+      const fgNonZero = Number.isSafeInteger(result?.value?.exitCode) && result.value.exitCode !== 0
+      if (fgTimedOut && !text.includes(BASH_TIMEOUT_HINT)) {
+        blocks = [...blocks, { type: 'text', text: BASH_TIMEOUT_HINT }]
+      } else if (fgNonZero && /not a tty|stdin is not a tty|no tty|requires? (?:an? )?(?:interactive )?tty|interactive terminal/i.test(text) && !text.includes(BASH_TTY_HINT)) {
+        blocks = [...blocks, { type: 'text', text: BASH_TTY_HINT }]
+      }
+      const plan = nativePlanFor(this, exec)
+      const hint = plan && !plan.input ? nativeHint(exec.agent.session, plan.tool) : undefined
+      if (hint !== undefined && !text.includes(hint)) blocks = [...blocks, { type: 'text', text: hint }]
+      return blocks === baseContent ? decision : { ...decision, content: blocks }
+    }
+
+    if (exec?.name === 'run_code' && exec.parent === undefined && !Object.hasOwn(decision, 'value')) {
+      return programBashFeedback.finish(exec, decision, baseContent)
     }
 
     let workingContent = baseContent
     let browserCompacted = false
-    if (compactBrowserSnapshots && !Object.hasOwn(decision, 'value') && isBrowserSnapshotTool(exec?.name, exec?.arguments)) {
+    if (compactBrowserSnapshots && exec?.parent === undefined && !Object.hasOwn(decision, 'value') && isBrowserSnapshotTool(exec?.name, exec?.arguments)) {
       workingContent = baseContent.map(block => {
-        if (block?.type === 'text' && typeof block.text === 'string') {
+        if (block?.type === 'text' && typeof block.text === 'string' && !block.text.includes(BASH_TRUNCATED_MARKER)) {
           const res = compactBrowserSnapshotText(block.text)
           if (res.compacted) {
             browserCompacted = true
@@ -654,19 +823,18 @@ export function apply(ctx, config = {}) {
     }
 
     const { limit: postLimit, prefix: postPrefix } = inlineLimitFor(exec)
-    if (postLimit > 0 && !Object.hasOwn(decision, 'value')) {
-      const { blocks, truncated } = truncateContentBlocks(workingContent, postLimit, postPrefix)
+    if (postLimit > 0 && !isProgramDataCall(exec) && !Object.hasOwn(decision, 'value')) {
+      const spillOpt = exec?.parent !== undefined ? { saveToFile: false } : {}
+      const { blocks, truncated } = truncateContentBlocks(workingContent, postLimit, postPrefix, undefined, spillOpt)
       if (truncated) return { ...decision, content: blocks }
     }
     if (browserCompacted) return { ...decision, content: workingContent }
 
     if (postWriteSyntaxCheck && WRITE_SYNTAX_TOOLS.has(exec?.name) && !Object.hasOwn(decision, 'value')) {
-      const rawPath = exec?.arguments?.file_path
+      const rawPath = result?.value?.path ?? exec?.arguments?.file_path
       if (typeof rawPath === 'string' && rawPath.trim().length > 0 && !text.includes('[post-write syntax check FAILED]')) {
-        const cwd = exec?.agent?.session?.header?.cwd
-        const expanded = expandHome(rawPath.trim())
-        const absPath = isAbsolute(expanded) ? expanded : (typeof cwd === 'string' && cwd.length > 0 ? resolve(cwd, expanded) : expanded)
-        const check = quickSyntaxCheck(absPath)
+        const absPath = resolveSessionPath(exec, rawPath)
+        const check = exec?.host === undefined ? quickSyntaxCheck(absPath, result?.value?.after) : { ok: true }
         if (check.ok === false) {
           const diag = `[post-write syntax check FAILED (${check.language})]: ${check.message}\nFix the syntax error immediately before moving on.`
           return { ...decision, content: [...baseContent, { type: 'text', text: diag }] }

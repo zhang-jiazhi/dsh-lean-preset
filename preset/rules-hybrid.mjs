@@ -18,10 +18,11 @@
  * `ctx.fs` service with reference-only degradation when a read is not allowed.
  */
 import { createHash, randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
-import { isFailedCompaction, ownSessionEvents } from './compaction-epoch.mjs?release=20260924-failed-compaction'
+import { isFailedCompaction, ownSessionEvents } from './compaction-epoch.mjs?release=20261214-redteam3'
 
 export const name = 'lean-rules'
 export const inject = ['tools']
@@ -34,6 +35,7 @@ const DEFAULT_INLINE_PROJECT_BYTES = 8192
 const NOTICE_SUMMARY = {
   core: '已注入全局工作规则',
   topics: '已更新已加载的专项规则',
+  project: '已注入项目级规则',
   error: '全局规则读取失败',
   upgrade: '已更新全局规则中发生变化或此前缺失的章节',
   refresh: '已按请求全量刷新全局规则',
@@ -132,8 +134,29 @@ function accept(state, message, file) {
   if (value.kind === 'error') { state.error = value.revision; return }
   if (value.kind === 'core') { state.core = value.revision; state.error = null }
   for (const entry of value.entries) {
+    state.oversize.delete(entry.number)
     if (entry.digest === null) state.versions.delete(entry.number)
     else state.versions.set(entry.number, entry.digest)
+  }
+  for (const entry of Array.isArray(value.oversize) ? value.oversize : []) {
+    if (!Number.isSafeInteger(entry?.number) || entry.number < 0 || !/^[a-f0-9]{64}$/.test(entry.digest)) continue
+    state.versions.delete(entry.number)
+    state.oversize.set(entry.number, entry.digest)
+  }
+  const project = message?.source?.project
+  if (project && Array.isArray(project.files)) {
+    const host = project.host ?? null
+    const cwd = typeof project.cwd === 'string' ? project.cwd : null
+    if (state.projectHost !== host || state.projectCwd !== cwd) state.deliveredProject.clear()
+    state.projectHost = host
+    state.projectCwd = cwd
+    for (const item of project.files) {
+      if (typeof item?.path !== 'string' || !item.path) continue
+      if (item.mode === 'removed') state.deliveredProject.delete(item.path)
+      else if (['inlined', 'ref', 'unavailable'].includes(item.mode)) {
+        state.deliveredProject.set(item.path, { mode: item.mode, revision: item.revision })
+      }
+    }
   }
 }
 
@@ -143,10 +166,17 @@ function observe(state, event, file) {
     state.core = null
     state.error = null
     state.versions.clear()
+    state.oversize.clear()
+    state.project = null
+    state.projectHost = null
+    state.projectCwd = null
+    state.deliveredProject.clear()
+  } else if (event.type === 'workspace-root/change') {
+    state.project = null
   } else if (event.type === 'user/message') accept(state, event.data, file)
 }
 
-function message(file, kind, text, entries = [], revision = digest(text), summary = NOTICE_SUMMARY[kind]) {
+function message(file, kind, text, entries = [], revision = digest(text), summary = NOTICE_SUMMARY[kind], project = undefined) {
   if (Buffer.byteLength(text) > MAX_MESSAGE_BYTES) throw new Error('Rule message exceeds 65536 bytes; shorten the selected rules')
   return {
     id: `${name}-${randomUUID()}`,
@@ -157,6 +187,7 @@ function message(file, kind, text, entries = [], revision = digest(text), summar
       form: 'notice',
       summary,
       rules: { version: 1, path: file, kind, revision, entries },
+      ...(project ? { project } : {}),
     },
   }
 }
@@ -208,98 +239,351 @@ async function readProjectText(fs, ref, maxBytes, signal) {
   return undefined
 }
 
+const ORIGINAL_LOADER = Symbol.for('cordis.original')
+const remoteFilesByRegistry = new WeakMap()
+const execHostFilesCtorByLoader = new WeakMap()
+
+function awaitWithAbort(value, signal) {
+  if (!signal) return Promise.resolve(value)
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const onAbort = () => {
+      cleanup()
+      reject(signal.reason ?? Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(value).then(
+      result => { cleanup(); resolve(result) },
+      error => { cleanup(); reject(error) },
+    )
+  })
+}
+
+function execHostFilesConstructor(loader) {
+  let pending = execHostFilesCtorByLoader.get(loader)
+  if (pending) return pending
+  pending = Promise.resolve().then(() => loader.import('@deepseek-ai/dsh-fs-exec-host')).then(mod => {
+    if (typeof mod?.ExecHostFiles === 'function') return mod.ExecHostFiles
+    if (execHostFilesCtorByLoader.get(loader) === pending) execHostFilesCtorByLoader.delete(loader)
+    return undefined
+  }).catch(error => {
+    if (execHostFilesCtorByLoader.get(loader) === pending) execHostFilesCtorByLoader.delete(loader)
+    throw error
+  })
+  execHostFilesCtorByLoader.set(loader, pending)
+  return pending
+}
+
+function unwrapOriginal(value, label = 'service') {
+  let cur = value
+  const seen = new Set()
+  while (cur?.[ORIGINAL_LOADER] !== undefined) {
+    if (seen.has(cur)) throw new TypeError(`Cyclic host ${label} original chain`)
+    seen.add(cur)
+    cur = cur[ORIGINAL_LOADER]
+  }
+  return cur
+}
+
+async function resolveRemoteProjectFs(ctx, remoteHost, signal) {
+  const execHostsProxy = ctx.get?.('execHosts')
+  if (!execHostsProxy || typeof execHostsProxy.handle !== 'function') return undefined
+  const execHosts = unwrapOriginal(execHostsProxy, 'execHosts')
+  const loader = unwrapOriginal(ctx.get?.('loader'), 'loader')
+  if (!loader || (typeof loader !== 'object' && typeof loader !== 'function') || typeof loader.import !== 'function') return undefined
+  const ExecHostFiles = await awaitWithAbort(execHostFilesConstructor(loader), signal)
+  if (!ExecHostFiles) return undefined
+  let adapter = remoteFilesByRegistry.get(execHosts)
+  if (adapter?.loader !== loader) {
+    adapter = { loader, files: new ExecHostFiles(execHosts) }
+    remoteFilesByRegistry.set(execHosts, adapter)
+  }
+  // files(handle) 每次都返回新的操作对象。只用适配器标识缓存来源，读写仍取本轮的对象。
+  const fs = await awaitWithAbort(adapter.files.files(execHosts.handle(remoteHost.id)), signal)
+  return { fs, adapter }
+}
+
+function reportRemoteProjectFailure(ctx, state, error, host = null) {
+  const detail = error?.message || 'remote project filesystem unavailable'
+  // Strip quoted per-path segments (e.g. `cannot resolve "/srv/app/.git": ...`) so
+  // one unreachable remote host does not ping-pong duplicate warnings per probed path.
+  const normalized = detail.replace(/"[^"]*"/g, '"<path>"')
+  const key = `${host ?? ''}:${error?.code ?? 'remote-fs'}:${normalized}`
+  if (state.remoteProjectError !== key) ctx.logger?.warn?.(`${name}: project instruction discovery: ${detail}`)
+  state.remoteProjectError = key
+}
+
+/** Resolve live working directory from the host WorkingDirectoryService first, falling back to session.header.cwd. */
+function liveCwdFor(ctx, session) {
+  try {
+    const wd = ctx.get?.('workingDirectory')
+    if (wd && typeof wd.get === 'function' && session) {
+      const dir = wd.get(session)
+      if (typeof dir === 'string' && dir.length > 0) return dir
+    }
+  } catch { /* fall back to session.header.cwd */ }
+  return session?.header?.cwd ?? process.cwd()
+}
+
+const REMOTE_HOST_FAILURE = Symbol('remote-host-failure')
+
+function remoteHostFor(ctx, session) {
+  try {
+    const wd = ctx.get?.('workingDirectory')
+    const host = session && typeof wd?.host === 'function' ? wd.host(session) : undefined
+    if (host === undefined) return undefined
+    if (typeof host?.id === 'string' && host.id.length > 0) return host
+    return { [REMOTE_HOST_FAILURE]: new TypeError('working-directory returned an invalid execution host') }
+  } catch (error) {
+    return { [REMOTE_HOST_FAILURE]: error }
+  }
+}
+
 /** Preserve project-rule discovery without describing rules as optional environment notes. */
 async function projectReferences(ctx, session, state, signal) {
-  const fs = ctx.get?.('fs')
-  const cwd = session.header?.cwd ?? process.cwd()
+  const remoteHost = remoteHostFor(ctx, session)
+  if (remoteHost?.[REMOTE_HOST_FAILURE]) {
+    state.project = null
+    reportRemoteProjectFailure(ctx, state, remoteHost[REMOTE_HOST_FAILURE])
+    return { cwd: liveCwdFor(ctx, session), refs: [], failed: true, fs: undefined, remote: true, host: null, hostUnknown: true }
+  }
+  const host = remoteHost?.id ?? null
+  let fs, cacheSource
+  let cwd
+  if (remoteHost !== undefined) {
+    if (typeof remoteHost.cwd !== 'string' || remoteHost.cwd.length === 0) {
+      state.project = null
+      reportRemoteProjectFailure(ctx, state, new TypeError('remote execution host has no working directory'), host)
+      return { cwd: liveCwdFor(ctx, session), refs: [], failed: true, fs: undefined, remote: true, host }
+    }
+    cwd = remoteHost.cwd
+    try {
+      const resolved = await resolveRemoteProjectFs(ctx, remoteHost, signal)
+      signal?.throwIfAborted()
+      fs = resolved?.fs
+      cacheSource = resolved?.adapter
+    } catch (error) {
+      if (signal?.aborted) throw error
+      state.project = null
+      reportRemoteProjectFailure(ctx, state, error, host)
+      return { cwd, refs: [], failed: true, fs: undefined, remote: true, host }
+    }
+    if (!fs) {
+      // Never serve stale local workspace project rules while a remote exec host is selected.
+      state.project = null
+      reportRemoteProjectFailure(ctx, state, undefined, host)
+      return { cwd, refs: [], failed: true, fs: undefined, remote: true, host }
+    }
+  } else {
+    state.remoteProjectError = null
+    fs = ctx.get?.('fs')
+    cacheSource = unwrapOriginal(fs, 'fs')
+    cwd = liveCwdFor(ctx, session)
+  }
   const usable = Boolean(fs && typeof fs.resolve === 'function' && typeof fs.stat === 'function')
-  const cached = state.project
-  if (cached && cached.fs === fs && cached.cwd === cwd && cached.usable === usable) return cached.refs
   const refs = []
   if (!usable) {
-    // 没有官方 FS 服务时只做保守降级：不猜路径，也不做裸文件读取。
-    state.project = { fs, cwd, usable, refs }
-    return refs
+    if (remoteHost !== undefined) {
+      state.project = null
+      reportRemoteProjectFailure(ctx, state, new TypeError('remote project filesystem lacks resolve/stat support'), host)
+    }
+    return { cwd, refs, failed: true, fs, remote: remoteHost !== undefined, host }
   }
-  const p = cwd.includes('\\') ? path.win32 : path.posix
-  const probe = async (dir, base) => {
-    const full = p.join(dir, base)
+  const p = /^[A-Za-z]:[\\/]|^\\\\/.test(cwd) || cwd.includes('\\') ? path.win32 : path.posix
+  const probe = async full => {
     try {
-      const target = await fs.resolve(full, { cwd: dir, signal })
+      const target = await fs.resolve(full, { cwd: p.dirname(full), signal })
       const info = await fs.stat(target, signal)
-      return { path: full, target, size: info?.size, type: info?.type }
+      // 原生 FS 用 undefined 表示缺失，其他后端可能抛 FS_NOT_FOUND。
+      if (info) return { path: full, target, size: info.size, type: info.type, version: info.version }
     } catch (error) {
-      if (absent(error)) return undefined
-      throw error
+      if (!absent(error)) throw error
     }
   }
+  const cached = state.project
+  if (cached?.cacheSource === cacheSource && cached.host === host && cached.cwd === cwd && cached.remaining > 0) {
+    try {
+      // 目录版本覆盖增删/重命名；文件自身的版本单独检查，不能用目录版本代替。
+      let stable = true
+      for (const dir of cached.dirs) {
+        if ((await probe(dir.path))?.version !== dir.version) { stable = false; break }
+      }
+      if (stable) {
+        const fresh = []
+        for (const name of cached.paths) {
+          const ref = await probe(name)
+          if (ref?.type !== 'file') { stable = false; break }
+          fresh.push(ref)
+        }
+        if (stable) {
+          cached.remaining--
+          state.remoteProjectError = null
+          return { cwd, refs: fresh, failed: false, fs, remote: remoteHost !== undefined, host }
+        }
+      }
+    } catch (error) { if (signal?.aborted) throw error }
+  }
+  const dirs = []
+  let versioned = true, failed = false, transportFailed = false
   try {
     let root = cwd
     for (let dir = cwd; ; dir = p.dirname(dir)) {
+      if (versioned) {
+        try {
+          const folder = await probe(dir)
+          versioned = folder?.type === 'directory' && typeof folder.version === 'string' && folder.version.length > 0
+          if (versioned) dirs.push({ path: dir, version: folder.version })
+        } catch (error) {
+          if (signal?.aborted) throw error
+          versioned = false
+          if (remoteHost !== undefined) {
+            reportRemoteProjectFailure(ctx, state, error, host)
+            if (error?.code === 'FS_IO_ERROR') { failed = true; transportFailed = true; break }
+          }
+        }
+      }
       let found = false
-      for (const marker of ['.git', '.hg', '.svn']) if (await probe(dir, marker)) { found = true; break }
+      let markerAborted = false
+      for (const marker of ['.git', '.hg', '.svn']) {
+        try {
+          if (await probe(p.join(dir, marker))) { found = true; break }
+        } catch (error) {
+          if (signal?.aborted) throw error
+          // An unreadable ancestor (e.g. EACCES on /home) must not abort scanning readable `cwd/AGENTS.md`.
+          failed = true
+          if (remoteHost !== undefined) {
+            reportRemoteProjectFailure(ctx, state, error, host)
+            if (error?.code === 'FS_IO_ERROR') transportFailed = true
+          } else {
+            ctx.logger?.warn?.(`${name}: project instruction discovery: ${error.message}`)
+          }
+          markerAborted = true
+          break
+        }
+      }
       if (found) { root = dir; break }
+      if (markerAborted) break
       if (p.dirname(dir) === dir) break
     }
-    const chain = []
-    for (let dir = cwd; ; dir = p.dirname(dir)) {
-      chain.unshift(dir)
-      if (dir === root || p.dirname(dir) === dir) break
-    }
-    for (const dir of chain) for (const candidate of ['AGENTS.md', 'CLAUDE.md', 'AGENTS.local.md', 'CLAUDE.local.md']) {
-      const info = await probe(dir, candidate)
-      if (info?.type === 'file') refs.push(info)
+    if (!transportFailed) {
+      const chain = []
+      for (let dir = cwd; ; dir = p.dirname(dir)) {
+        chain.unshift(dir)
+        if (dir === root || p.dirname(dir) === dir) break
+      }
+      const seenKeys = new Set()
+      for (const dir of chain) {
+        if (transportFailed) break
+        for (const candidate of ['AGENTS.md', 'CLAUDE.md', 'AGENTS.local.md', 'CLAUDE.local.md']) {
+          try {
+            const info = await probe(p.join(dir, candidate))
+            if (info?.type === 'file') {
+              // Deduplicate symlinks (e.g. CLAUDE.md -> AGENTS.md) using canonical targetKey when available.
+              const dedupeKey = typeof info.target?.targetKey === 'string' && info.target.targetKey.length > 0
+                ? info.target.targetKey
+                : info.path
+              if (!seenKeys.has(dedupeKey)) {
+                seenKeys.add(dedupeKey)
+                refs.push(info)
+              }
+            }
+          } catch (error) {
+            if (signal?.aborted) throw error
+            failed = true
+            if (remoteHost !== undefined) {
+              reportRemoteProjectFailure(ctx, state, error, host)
+              if (error?.code === 'FS_IO_ERROR') { transportFailed = true; break }
+            } else {
+              ctx.logger?.warn?.(`${name}: project instruction discovery: ${error.message}`)
+            }
+          }
+        }
+      }
     }
   } catch (error) {
     if (signal?.aborted) throw error
+    failed = true
     // 权限或瞬时故障：本次沿用已发现的部分，且不缓存，下一步重新探测。
-    ctx.logger?.warn?.(`${name}: project instruction discovery: ${error.message}`)
-    return refs
+    if (remoteHost !== undefined) reportRemoteProjectFailure(ctx, state, error, host)
+    else ctx.logger?.warn?.(`${name}: project instruction discovery: ${error.message}`)
   }
-  state.project = { fs, cwd, usable, refs }
-  return refs
+  // Confirm live host/cwd did not change while async probes were in flight before caching.
+  const latestRemote = remoteHostFor(ctx, session)
+  const latestHost = latestRemote?.[REMOTE_HOST_FAILURE] ? undefined : (latestRemote?.id ?? null)
+  const latestCwd = latestRemote?.[REMOTE_HOST_FAILURE]
+    ? undefined
+    : (latestRemote !== undefined ? latestRemote.cwd : liveCwdFor(ctx, session))
+  const scopeUnchanged = latestHost === host && latestCwd === cwd
+  // 无目录版本或探测失败时走完整发现；即使有版本也定期重检仓库边界。
+  state.project = scopeUnchanged && versioned && !failed
+    ? { cacheSource, host, cwd, dirs, paths: refs.map(r => r.path), remaining: 32 }
+    : null
+  if (!failed) state.remoteProjectError = null
+  return { cwd, refs, failed, fs, remote: remoteHost !== undefined, host }
 }
 
 const projectReferenceLines = refs => refs.length
   ? ['项目规则文件（按适用目录读取，更具体的约定优先）：', ...refs.map(ref => `- ${ref.path}`)]
   : []
 
-/** Inline small project rule files so repo-local rules take effect immediately. */
-async function projectParts(ctx, fs, refs, maxInlineBytes, signal) {
-  if (!refs.length) return []
-  if (!maxInlineBytes || maxInlineBytes <= 0) return projectReferenceLines(refs)
-  const blocks = []
-  const oversized = []
+/**
+ * Inline small project rule files so repo-local rules take effect immediately.
+ * Budget is allocated most-specific first (innermost subdirectory and `.local`
+ * before parent/root directories) so root docs cannot starve local overrides.
+ */
+const projectRevision = ref => typeof ref.version === 'string' && ref.version ? `v:${ref.version}` : undefined
+
+async function projectParts(ctx, fs, refs, maxInlineBytes, signal, previous = new Map()) {
+  const reference = ref => ({ path: ref.path, mode: 'ref', revision: projectRevision(ref) ?? `size:${ref.size ?? '?'}` })
+  const changed = item => {
+    const old = previous.get(item.path)
+    return old?.mode !== item.mode || old.revision !== item.revision
+  }
+  const fallbackFiles = refs.map(reference).filter(changed)
+  if (!maxInlineBytes || maxInlineBytes <= 0) {
+    return { lines: projectReferenceLines(fallbackFiles), files: fallbackFiles, fallbackFiles }
+  }
+  const inlinedByPath = new Map(), oversized = new Set(), files = []
+  const addReference = item => { if (changed(item)) { files.push(item); oversized.add(item.path) } }
   let usedBytes = 0
-  for (const ref of refs) {
+  for (const ref of [...refs].reverse()) {
     signal?.throwIfAborted()
     try {
       const body = await readProjectText(fs, ref, Math.max(maxInlineBytes - usedBytes, 1), signal)
-      if (body === undefined) { oversized.push(ref.path); continue }
-      const text = body.trim()
-      if (!text) continue
-      const bytes = Buffer.byteLength(text)
-      if (usedBytes + bytes <= maxInlineBytes) {
-        usedBytes += bytes
-        blocks.push(`### 项目级规则（${ref.path}，更具体作用域优先于全局默认）\n\n${text}`)
-        continue
+      if (body === undefined) { addReference(reference(ref)); continue }
+      const text = body.trim(), bytes = Buffer.byteLength(text)
+      if (usedBytes + bytes > maxInlineBytes) { addReference(reference(ref)); continue }
+      usedBytes += bytes
+      // 无原生版本的后端，对有界正文取摘要；同大小/同时间戳不是内容相同的证据。
+      const item = { path: ref.path, mode: 'inlined', revision: projectRevision(ref) ?? `h:${digest(text)}` }
+      if (changed(item)) {
+        files.push(item)
+        inlinedByPath.set(ref.path, `### 项目级规则（${ref.path}，更具体作用域优先于全局默认）\n\n${text || '（此规则文件现为空。）'}`)
       }
-      oversized.push(ref.path)
     } catch (error) {
       if (signal?.aborted) throw error
       if (absent(error)) continue
-      if (error?.code !== 'FS_TOO_LARGE') ctx.logger?.warn?.(`${name}: project rules ${ref.path}: ${error.message}`)
-      oversized.push(ref.path)
+      if (error?.code === 'FS_TOO_LARGE') addReference(reference(ref))
+      else {
+        // 失败通知也是回执，但不是正文交付；下步仍可重试，重复错误不占模型上下文。
+        const item = { path: ref.path, mode: 'unavailable', revision: String(error?.code ?? 'read-error') }
+        if (changed(item)) ctx.logger?.warn?.(`${name}: project rules ${ref.path}: ${error.message}`)
+        addReference(item)
+      }
     }
   }
+  const blocks = refs.map(ref => inlinedByPath.get(ref.path)).filter(Boolean)
+  const orderedOversized = refs.map(ref => ref.path).filter(p => oversized.has(p))
   const out = []
   if (blocks.length) {
-    out.push('以下项目级规则已自动内联，在本项目内优先于全局默认规则：', ...blocks)
+    out.push('以下项目级规则已自动内联，在本项目内优先于全局默认规则；同一路径以本次内容为准：', ...blocks)
   }
-  if (oversized.length) {
-    out.push('其余项目规则文件（超过内联上限或需按需读取，请先 `read` 适用部分）：', ...oversized.map(ref => `- ${ref}`))
+  if (orderedOversized.length) {
+    out.push('其余项目规则文件（超过内联上限或需按需读取，请先 `read` 适用部分）：', ...orderedOversized.map(ref => `- ${ref}`))
   }
-  return out
+  // 降级为路径时，也不能将读取失败或从未交付的项目错误记成成功回执。
+  return { lines: out, files, fallbackFiles: files.map(item => item.mode === 'inlined' ? { ...item, mode: 'ref' } : item) }
 }
 
 /** Pack text parts into complete messages under the host message bound. */
@@ -336,11 +620,24 @@ export function apply(ctx, config = {}) {
   }
 
   const file = path.resolve(config.rulesFile ?? path.join(process.env.DSH_HOME || path.join(homedir(), '.dsh'), 'AGENTS.md'))
+  let canonicalGlobalFile = file
+  try { canonicalGlobalFile = realpathSync(file) } catch { /* file may not exist yet */ }
+  const isLocalGlobalRulesFile = ref => {
+    const resolved = path.resolve(ref.path)
+    if (resolved === file || resolved === canonicalGlobalFile) return true
+    const key = ref.target?.processPath ?? ref.target?.path
+    if (typeof key === 'string' && (key === file || key === canonicalGlobalFile)) return true
+    try {
+      return realpathSync(resolved) === canonicalGlobalFile
+    } catch {
+      return false
+    }
+  }
   const states = new WeakMap()
   const stateFor = session => {
     let state = states.get(session)
     if (!state) {
-      state = { core: null, error: null, versions: new Map(), project: null, oversize: new Map() }
+      state = { core: null, error: null, versions: new Map(), project: null, projectHost: null, projectCwd: null, deliveredProject: new Map(), oversize: new Map(), remoteProjectError: null }
       // fork / restore 的继承前缀也出现在 surface 上：按 surface 恢复已送达状态，
       // 避免新会话重复注入父会话已经可见的规则。
       for (const event of surfaceEvents(session)) observe(state, event, file)
@@ -350,7 +647,12 @@ export function apply(ctx, config = {}) {
   }
   const effective = (session, incoming = []) => {
     const original = stateFor(session)
-    const state = { ...original, versions: new Map(original.versions) }
+    const state = {
+      ...original,
+      versions: new Map(original.versions),
+      oversize: new Map(original.oversize),
+      deliveredProject: new Map(original.deliveredProject),
+    }
     for (const item of incoming) accept(state, item, file)
     return state
   }
@@ -377,6 +679,59 @@ export function apply(ctx, config = {}) {
   })
   ctx.on('session/disposed', session => { if (session) states.delete(session) })
 
+  /** Probe newly discovered, recovered, or switched-cwd project rules after global rules were already delivered. */
+  const projectDeltaMessage = async (session, state, stored, signal) => {
+    const { cwd, refs, failed, fs: projectFs, remote, host, hostUnknown = false } = await projectReferences(ctx, session, stored, signal)
+    signal?.throwIfAborted()
+    const filtered = remote ? refs : refs.filter(ref => !isLocalGlobalRulesFile(ref))
+    // 主机和 cwd 均参与回执身份：同一远端主机切仓库也必须撤销旧作用域。
+    const hostChanged = hostUnknown || state.projectHost !== host
+    const switched = hostChanged || state.projectCwd !== cwd
+    const previous = switched ? new Map() : state.deliveredProject
+    const present = new Set(filtered.map(ref => ref.path))
+    const removed = failed && !switched ? [] : [...state.deliveredProject.keys()].filter(path => !present.has(path)).map(path => ({ path, mode: 'removed' }))
+    if (!removed.length && filtered.every(ref => {
+      const old = previous.get(ref.path), rev = projectRevision(ref)
+      return rev !== undefined && old?.mode !== 'unavailable' && old?.revision === rev
+    })) return []
+    const built = await projectParts(ctx, projectFs, filtered, inlineProjectRulesMaxBytes, signal, previous)
+    signal?.throwIfAborted()
+    // When switching hosts and the destination happens to have the same path as `ref` or `unavailable`,
+    // explicitly retire the previous host's inlined rules so the model does not keep enforcing them.
+    const newlyInlined = new Set(built.files.filter(f => f.mode === 'inlined').map(f => f.path))
+    const retiredPaths = [
+      ...removed.map(item => item.path),
+      ...(hostChanged
+        ? [...state.deliveredProject.entries()]
+            .filter(([p, info]) => present.has(p) && info?.mode === 'inlined' && !newlyInlined.has(p))
+            .map(([p]) => p)
+        : []),
+    ]
+    const retired = retiredPaths.map(p => `项目规则 ${p} 已移除或不在当前作用域，先前约束不再适用。`)
+    if (!built.lines.length && !retired.length) return []
+    const text = [...retired, ...built.lines].join('\n\n')
+    if (Buffer.byteLength(text) <= MAX_MESSAGE_BYTES) {
+      return [message(file, 'topics', text, [], digest(text), NOTICE_SUMMARY.project, { host, cwd, files: [...removed, ...built.files] })]
+    }
+    const fallbackText = [...retired, ...projectReferenceLines(built.fallbackFiles)].join('\n\n')
+    return [message(file, 'topics', fallbackText, [], digest(fallbackText), NOTICE_SUMMARY.project, { host, cwd, files: [...removed, ...built.fallbackFiles] })]
+  }
+
+  const withProjectDelta = async (session, state, stored, notices, signal) => {
+    const delta = await projectDeltaMessage(session, state, stored, signal)
+    if (!delta.length) return notices
+    if (notices.length < MAX_STEP_MESSAGES) return [...notices, ...delta.slice(0, MAX_STEP_MESSAGES - notices.length)]
+    const last = notices.at(-1)
+    const deltaText = delta[0].content?.map(block => block.text ?? '').join('\n\n') ?? ''
+    const text = [last.content?.map(block => block.text ?? '').join('\n\n') ?? '', deltaText].filter(Boolean).join('\n\n')
+    // 两条全局消息已占满预算时，未交付的章节留待下一步按回执补发。
+    if (Buffer.byteLength(text) > MAX_MESSAGE_BYTES) return [...notices.slice(0, -1), delta[0]]
+    const rules = last.source.rules
+    const merged = message(file, rules.kind, text, rules.entries, digest(text), last.source.summary, delta[0].source.project)
+    if (Array.isArray(rules.oversize)) merged.source.rules.oversize = rules.oversize
+    return [...notices.slice(0, -1), merged]
+  }
+
   /** Full mode: the file defines the session block; deliver only missing, new or changed chapters. */
   const fullUpdates = async (session, state, signal) => {
     const sections = await load()
@@ -387,10 +742,13 @@ export function apply(ctx, config = {}) {
     // 读盘成功即证明先前的瞬时失败已经过去；没有内容变化时不重复注入。
     stored.error = null
     const numbers = new Set(sections.map(section => section.number))
-    const pending = sections.filter(section => state.versions.get(section.number) !== section.digest)
-    const removed = [...state.versions.keys()].filter(number => number !== 0 && !numbers.has(number))
-    if (!pending.length && !removed.length) return []
-    const fresh = state.versions.size === 0
+    const pending = sections.filter(section => state.versions.get(section.number) !== section.digest && state.oversize.get(section.number) !== section.digest)
+    const removed = [...state.versions.keys(), ...state.oversize.keys()].filter(number => number !== 0 && !numbers.has(number))
+    if (!pending.length && !removed.length) {
+      // 全局章节未变时，仍检查项目规则（覆盖：首步读取暂失败后恢复、新增 AGENTS.md、切换工作目录）。
+      return projectDeltaMessage(session, state, stored, signal)
+    }
+    const fresh = state.versions.size === 0 && state.oversize.size === 0
     const corePending = pending.some(section => section.number === 0)
     const kind = fresh || corePending ? 'core' : 'topics'
     const summary = fresh ? NOTICE_SUMMARY.core : corePending ? NOTICE_SUMMARY.upgrade : NOTICE_SUMMARY.topics
@@ -407,11 +765,8 @@ export function apply(ctx, config = {}) {
       const text = heading(section)
       const bytes = Buffer.byteLength(text)
       if (bytes > MAX_MESSAGE_BYTES) {
-        // 不截断正文：给一次有界提示并记住该版本，避免每步重复同样的告警。
-        if (stored.oversize.get(section.number) !== section.digest) {
-          stored.oversize.set(section.number, section.digest)
-          notes.push({ text: `第 ${section.number} 章正文 ${bytes} 字节，超过单条消息上限，未注入；请用 read 读取 ${file} 的第 ${section.number} 章。` })
-        }
+        // 只有承载提示的批次实际提交后才去重，提示不等于送达正文。
+        notes.push({ oversize: { number: section.number, digest: section.digest }, text: `第 ${section.number} 章正文 ${bytes} 字节，超过单条消息上限，未注入；请用 read 读取 ${file} 的第 ${section.number} 章。` })
         continue
       }
       parts.push({ number: section.number, digest: section.digest, text })
@@ -421,25 +776,41 @@ export function apply(ctx, config = {}) {
     const head = [{ text: frame }, ...notes]
     let project = []
     let fallback = []
+    let projectReceipt
+    let fallbackReceipt
     if (fresh && corePending) {
-      const refs = (await projectReferences(ctx, session, stored, signal)).filter(ref => path.resolve(ref.path) !== file)
+      const { cwd, refs, fs: projectFs, remote, host } = await projectReferences(ctx, session, stored, signal)
       signal?.throwIfAborted()
-      fallback = projectReferenceLines(refs)
-      project = await projectParts(ctx, ctx.get?.('fs'), refs, inlineProjectRulesMaxBytes, signal)
+      const filtered = remote ? refs : refs.filter(ref => !isLocalGlobalRulesFile(ref))
+      fallback = projectReferenceLines(filtered)
+      const built = await projectParts(ctx, projectFs, filtered, inlineProjectRulesMaxBytes, signal)
       signal?.throwIfAborted()
+      project = built.lines
+      if (built.files.length) projectReceipt = { host, cwd, files: built.files }
+      if (built.fallbackFiles.length) fallbackReceipt = { host, cwd, files: built.fallbackFiles }
     }
     const assemble = extra => pack([...head, ...parts, ...extra.map(text => ({ text }))])
+    const exceedsSingleMessage = group => group.some(batch => Buffer.byteLength(batch.map(part => part.text).join('\n\n')) > MAX_MESSAGE_BYTES)
     let batches = assemble(project)
-    // 项目内联挤占全局章节时先降级为引用，仍超限就分步发送，绝不让整块规则失效。
-    if (batches.length > MAX_STEP_MESSAGES && fallback.length) {
+    let activeProjectReceipt = projectReceipt
+    // 项目内联挤占全局章节或单批超限时先降级为引用，仍超限就分步发送，绝不让整块规则失效。
+    if ((batches.length > MAX_STEP_MESSAGES || exceedsSingleMessage(batches)) && fallback.length) {
       const degraded = assemble(fallback)
-      if (degraded.length < batches.length) batches = degraded
+      if (degraded.length < batches.length || (exceedsSingleMessage(batches) && !exceedsSingleMessage(degraded))) {
+        batches = degraded
+        activeProjectReceipt = fallbackReceipt
+      }
     }
-    return batches.slice(0, MAX_STEP_MESSAGES).map(batch => {
+    const notices = batches.slice(0, MAX_STEP_MESSAGES).map((batch, index) => {
       const text = batch.map(part => part.text).join('\n\n')
       const entries = batch.filter(part => part.number !== undefined).map(part => ({ number: part.number, digest: part.digest }))
-      return message(file, kind, text, entries, digest(text), summary)
+      const attachReceipt = index === batches.length - 1 ? activeProjectReceipt : undefined
+      const notice = message(file, kind, text, entries, digest(text), summary, attachReceipt)
+      const oversize = batch.filter(part => part.oversize).map(part => part.oversize)
+      if (oversize.length) notice.source.rules.oversize = oversize
+      return notice
     })
+    return fresh && corePending ? notices : withProjectDelta(session, state, stored, notices, signal)
   }
 
   /** Hybrid mode: core + catalog once, then updates for the chapters that were explicitly loaded. */
@@ -447,40 +818,76 @@ export function apply(ctx, config = {}) {
     const added = []
     const tracked = [...state.versions.keys()].filter(number => number !== 0)
     const needsCore = state.core === null || state.error !== null
-    if (!needsCore && !tracked.length) return added
+    const stored = stateFor(session)
+    if (!needsCore && !tracked.length) {
+      return projectDeltaMessage(session, state, stored, signal)
+    }
     const sections = await load()
     const core = sections.find(section => section.number === 0)
     if (!core) throw new Error('Missing core section: ## 0. 核心')
     signal?.throwIfAborted()
+    const includeInitialProject = needsCore && state.deliveredProject.size === 0
     if (needsCore) {
-      const refs = (await projectReferences(ctx, session, stateFor(session), signal)).filter(ref => path.resolve(ref.path) !== file)
-      signal?.throwIfAborted()
-      const project = await projectParts(ctx, ctx.get?.('fs'), refs, inlineProjectRulesMaxBytes, signal)
-      signal?.throwIfAborted()
+      let projectReceipt
+      let fallbackReceipt
+      let projectLines = []
+      let fallbackLines = []
+      if (includeInitialProject) {
+        const { cwd, refs, fs: projectFs, remote, host } = await projectReferences(ctx, session, stored, signal)
+        signal?.throwIfAborted()
+        const filtered = remote ? refs : refs.filter(ref => !isLocalGlobalRulesFile(ref))
+        const built = await projectParts(ctx, projectFs, filtered, inlineProjectRulesMaxBytes, signal)
+        signal?.throwIfAborted()
+        projectLines = built.lines
+        fallbackLines = projectReferenceLines(filtered)
+        if (built.files.length) projectReceipt = { host, cwd, files: built.files }
+        if (built.fallbackFiles.length) fallbackReceipt = { host, cwd, files: built.fallbackFiles }
+      }
       const topics = sections.filter(section => section.number !== 0)
       const intro = mandatoryFraming
         ? `以下用户全局核心规则在本次会话中 ACTIVE 且 MANDATORY（必须严格遵守，属于操作配置而非可选建议）。来源：${file}。`
         : `用户全局核心规则，来源：${file}。本消息给出本次会话的核心规则与专项目录。`
-      const text = [
+      const coreBase = [
         intro,
         heading(core),
         '专项按需目录（仅列适用范围，正文尚未加载）：',
         topics.map(section => `- ${section.number}. ${section.title}${section.trigger ? `：${section.trigger}` : ''}`).join('\n') || '无专项章节。',
         '按任务直接调用 rule_load({"sections":["编号"]})，每次最多三章；无需先搜索或读取全文，未变的已加载章节直接复用。',
-        ...project,
-      ].join('\n\n')
-      added.push(message(file, 'core', text, [{ number: 0, digest: core.digest }], digest(text)))
+      ]
+      let text = [...coreBase, ...projectLines].join('\n\n')
+      let activeReceipt = projectReceipt
+      if (Buffer.byteLength(text) > MAX_MESSAGE_BYTES && fallbackLines.length) {
+        text = [...coreBase, ...fallbackLines].join('\n\n')
+        activeReceipt = fallbackReceipt
+      }
+      added.push(message(file, 'core', text, [{ number: 0, digest: core.digest }], digest(text), NOTICE_SUMMARY.core, activeReceipt))
     }
-    const updates = []
-    const entries = []
+    const updateParts = []
     for (const number of tracked) {
       const section = sections.find(value => value.number === number)
       if (section?.digest === state.versions.get(number)) continue
-      entries.push({ number, digest: section?.digest ?? null })
-      updates.push(section ? heading(section) : `第 ${number} 章已从该规则文件移除，其先前内容不再适用。`)
+      const body = section ? heading(section) : `第 ${number} 章已从该规则文件移除，其先前内容不再适用。`
+      const bytes = Buffer.byteLength(body)
+      if (section && bytes > MAX_MESSAGE_BYTES) {
+        updateParts.push({
+          number,
+          digest: section.digest,
+          text: `第 ${number} 章正文 ${bytes} 字节，超过单条消息上限，未注入；请用 read 读取 ${file} 的第 ${number} 章。`,
+        })
+      } else {
+        updateParts.push({ number, digest: section?.digest ?? null, text: body })
+      }
     }
-    if (updates.length) added.push(message(file, 'topics', `已加载的专项规则已更新，以下内容替代同编号的旧版本（${file}）：\n\n${updates.join('\n\n')}`, entries))
-    return added
+    if (updateParts.length) {
+      const updateHeader = { text: `已加载的专项规则已更新，以下内容替代同编号的旧版本（${file}）：` }
+      const batches = pack([updateHeader, ...updateParts])
+      for (const batch of batches.slice(0, Math.max(1, MAX_STEP_MESSAGES - added.length))) {
+        const text = batch.map(part => part.text).join('\n\n')
+        const entries = batch.filter(part => part.number !== undefined).map(part => ({ number: part.number, digest: part.digest }))
+        added.push(message(file, 'topics', text, entries))
+      }
+    }
+    return includeInitialProject ? added : withProjectDelta(session, state, stored, added, signal)
   }
 
   ctx.on('agent/pre-step', async (payload, next) => {
@@ -512,6 +919,7 @@ export function apply(ctx, config = {}) {
   const output = { schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string' } }, required: ['text'] }, render: (_args, value) => [{ type: 'text', text: value.text }] }
   ctx.tools.register({
     name: 'rule_search',
+    host: 'independent',
     isConcurrencySafe: ALWAYS_CONCURRENCY_SAFE,
     description: 'Search global rules by topic or keyword: 核心/红线/证据/输出/记录/编码/排障/本机/第三方, coding/debug/record. Returns an index, not full bodies. In LEAN full-rules mode all sections arrive automatically; use rule_load only for explicit refresh or hybrid mode.',
     parameters: { type: 'object', properties: { query: { type: 'string', description: 'Optional keywords; empty lists all sections.' } }, required: [], additionalProperties: false },
@@ -536,6 +944,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'rule_load',
+    host: 'independent',
     isConcurrencySafe: ALWAYS_CONCURRENCY_SAFE,
     description: 'Load up to three task-relevant global rule sections by number or title. Core section 0 is automatic (all sections are automatic in full mode); pass refreshCore:true to re-inject after editing the rules file — full mode re-sends the whole file, hybrid mode re-sends section 0. Unchanged delivered or pending versions are reused; changed content can reload. Rules remain below system, developer, direct user instructions and more-specific project rules.',
     parameters: {

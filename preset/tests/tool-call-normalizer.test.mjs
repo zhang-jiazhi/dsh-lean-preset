@@ -15,6 +15,12 @@ test('subagent empty route fields mean "inherit", not a validation error', () =>
     { prompt: 'x', provider: 'agentrouter', model: 'gpt-6', reasoning_effort: 'high' },
   )
   assert.deepEqual(normalizeToolArguments('list_subagent_models', { provider: '', model: '' }), {})
+  for (const name of ['subagent', 'subagent_fork']) {
+    const explicit = { prompt: 'fixture', provider: 'chosen', model: 'explicit', reasoning_effort: 'medium' }
+    assert.deepEqual(normalizeToolArguments(name, Object.freeze({ ...explicit })), explicit)
+    const partial = { prompt: 'fixture', provider: 'chosen' }
+    assert.deepEqual(normalizeToolArguments(name, { ...partial, model: '', reasoning_effort: '' }), partial)
+  }
 })
 
 test('bash gets a description and never escalates without a justification', () => {
@@ -48,6 +54,20 @@ test('escalation is kept only when strictly wider than the standing mode', () =>
   assert.equal(normalizeToolArguments('bash', args, 'workspace-write').sandbox_permissions, undefined)
   assert.equal(normalizeToolArguments('bash', args, 'danger-full-access').sandbox_permissions, undefined)
   assert.equal(normalizeToolArguments('bash', { ...args, sandbox_permissions: 'danger-full-access' }, 'workspace-write').sandbox_permissions, 'danger-full-access')
+})
+
+test('run_code removes redundant blank approval fields only under a known sufficient policy', () => {
+  const base = { code: 'inspect(42)', description: 'Check the fixture value', timeoutMs: 120000 }
+  const args = Object.freeze({ ...base, sandbox_permissions: 'workspace-write', justification: '' })
+  assert.deepEqual(normalizeToolArguments('run_code', args, 'danger-full-access'), base)
+  assert.deepEqual(normalizeToolArguments('run_code', { ...args, justification: '  ' }, 'workspace-write'), base)
+  assert.equal(normalizeToolArguments('run_code', base, 'workspace-write'), base)
+  for (const mode of ['read-only', 'unknown', undefined]) {
+    assert.deepEqual(normalizeToolArguments('run_code', args, mode), args)
+  }
+  const wider = { ...args, sandbox_permissions: 'danger-full-access', justification: 'The program needs a wider mode.' }
+  assert.deepEqual(normalizeToolArguments('run_code', wider, 'workspace-write'), wider)
+  assert.deepEqual(normalizeToolArguments('run_code', { ...wider, justification: '' }, 'workspace-write'), { ...wider, justification: '' })
 })
 
 test('mutating file tools also never escalate without a justification', () => {
@@ -148,7 +168,8 @@ test('a missing read path points at locating it instead of guessing again', asyn
     async () => ({ isError: true, content: [{ type: 'text', text }], ...(code === undefined ? {} : { error: { info: { code } } }) }),
   )
   const missing = await run('read', 'Error: cannot read "/repo/src/gone.cpp": not found', 'FS_NOT_FOUND')
-  assert.match(missing.content.at(-1).text, /rg |find /)
+  assert.match(missing.content.at(-1).text, /`glob`/)
+  assert.doesNotMatch(missing.content.at(-1).text, /tool_gateway/)
   assert.match(missing.content.at(-1).text, /do not guess|instead of guessing/i)
   // Only a missing path gets this hint; other read failures keep their text.
   const other = await run('read', 'Error: permission denied')

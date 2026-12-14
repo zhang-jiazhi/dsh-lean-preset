@@ -72,7 +72,10 @@ test('extractDeliverableFiles extracts real deliverables and ignores binaries, U
   assert.deepEqual(extractDeliverableFiles(skillMsg), ['rea_jxg/rebuild/skill-aliases.csv', 'rea_jxg/rebuild/contracts-skill.md'])
 
   assert.equal(toolCallReferencesFile('read', '{"path":"rea_jxg/rebuild/contracts-dialog.md"}', 'rea_jxg/rebuild/contracts-dialog.md'), true)
-  assert.equal(toolCallReferencesFile('bash', '{"command":"cat contracts-dialog.md"}', 'rea_jxg/rebuild/contracts-dialog.md'), true)
+  assert.equal(toolCallReferencesFile('bash', '{"command":"cat contracts-dialog.md"}', 'rea_jxg/rebuild/contracts-dialog.md'), false)
+  assert.deepEqual(extractDeliverableFiles('只读审阅。参考 `console.log`、`src/index.ts`。'), [])
+  assert.deepEqual(extractDeliverableFiles('已交付 `docs/new report.md`。'), ['docs/new report.md'])
+  assert.equal(toolCallReferencesFile('read', '{"file_path":"src/index.ts"}', 'src/index.ts', '/project/b', '/project/a'), false)
   assert.equal(toolCallReferencesFile('todo_write', '{"todos":[{"content":"contracts-dialog.md"}]}', 'rea_jxg/rebuild/contracts-dialog.md'), false)
   assert.equal(toolCallTargetsChild('send_message', '{"agent":"tradebatch-a","message":"继续"}', { name: 'tradebatch-a', childId: 'c1' }), true)
 })
@@ -99,6 +102,27 @@ test('busy-turn skimmed deliverable triggers exactly one stop-gate notice, then 
   assert.equal(h.injected.length, 1, 'same settlement must never trigger a second reminder')
 })
 
+test('settlement reminders only acknowledge children actually delivered within the notice budget', async () => {
+  const h = createMockHarness()
+  h.session.push('turn/start', { turn: 7 })
+  const names = Array.from({ length: 10 }, (_, i) => `worker-${i}`)
+  for (const name of names) {
+    h.session.push('subagent/catalog', { childId: name, name, label: 'fixture' })
+    h.session.push('user/message', {
+      source: { kind: 'subagent-settled', stopReason: 'max-tokens', senderSessionId: name }, content: [],
+    })
+  }
+  const inject = h.agent.inject
+  h.agent.inject = undefined
+  await h.fireTurnStopping(7)
+  h.agent.inject = inject
+  await h.fireTurnStopping(7)
+  await h.fireTurnStopping(7)
+  const text = h.injected.map(m => m.content[0].text)
+  assert.ok(text.every(t => t.length <= 1400))
+  for (const name of names) assert.equal(text.filter(t => t.includes(name)).length, 1, name)
+})
+
 test('reading delivered file or preceding agent-message relay marks deliverable consumed', async () => {
   const h = createMockHarness()
   h.session.push('turn/start', { turn: 10 })
@@ -112,10 +136,23 @@ test('reading delivered file or preceding agent-message relay marks deliverable 
     content: [{ type: 'text', text: 'Background subagent cstring-a finished. It sent you a message just before finishing, so its closing message is omitted.' }],
   })
   // Parent actually opens the delivered file
-  h.session.push('tool/call', { name: 'read', arguments: '{"path":"rea_jxg/rebuild/contracts-cstring.md"}' })
+  h.session.push('tool/call', { name: 'read', callId: 'inspect', arguments: '{"path":"rea_jxg/rebuild/contracts-cstring.md"}' })
+  h.session.push('tool/result', { message: { toolCallId: 'inspect', isError: false } })
 
   await h.fireTurnStopping(10)
   assert.equal(h.injected.length, 0, 'opening the delivered file satisfies the guard')
+})
+
+test('only a successful inspection of the exact delivered path counts', async () => {
+  for (const [path, failed, pending] of [['other/index.ts', false, 1], ['src/index.ts', true, 1], ['src/index.ts', false, 0]]) {
+    const h = createMockHarness()
+    h.session.push('turn/start', { turn: 1 })
+    h.session.push('user/message', { source: { kind: 'subagent-settled', senderSessionId: 'child', stopReason: 'completed' }, content: [{ type: 'text', text: '已交付 `src/index.ts`。' }] })
+    h.session.push('tool/call', { name: 'read', callId: 'inspect', arguments: JSON.stringify({ file_path: path }) })
+    h.session.push('tool/result', { message: { toolCallId: 'inspect', isError: failed } })
+    await h.fireTurnStopping(1)
+    assert.equal(h.injected.length, pending, `${path} failed=${failed}`)
+  }
 })
 
 test('incomplete max-tokens child ignored mid-turn triggers stop-gate, while explicit ack or send_message clears it', async () => {
@@ -217,7 +254,7 @@ test('preset mounts subagent-settlement-guard in lean.patch.yml', async () => {
   const preset = flatten(patch.flatMap((e) => e.insert ?? [])).find((r) => r.id === 'preset-lean')
   const row = flatten(preset.config.plugins).find((r) => r.id === 'subagent-settlement-guard')
   assert.ok(row, 'subagent-settlement-guard row missing from lean.patch.yml')
-  assert.match(row.name, /subagent-settlement-guard-entry-20261208-final\.mjs$/)
+  assert.match(row.name, /subagent-settlement-guard-entry-20261214-redteam3\.mjs$/)
   assert.equal(row.disabled, undefined)
   assert.equal(row.config.coldReconcile, true)
 })

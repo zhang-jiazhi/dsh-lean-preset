@@ -141,6 +141,27 @@ test('a model switch prices the proposed route, not the durable one', async () =
   assert.equal(f.calls[0][3], true)
 })
 
+test('late pressure lookups cannot reapply disposed or superseded policies', async () => {
+  for (const replace of [false, true]) {
+    const f = fixture(), delayed = Promise.withResolvers()
+    const info = { context: { contextWindow: 1_000_000 } }
+    f.ctx.llm.resolveModelInfo = () => delayed.promise
+    apply(f.ctx, { thresholdTokens: 200_000 })
+    const pending = f.engine.compactIfNeeded(f.agent, 'pressure')
+    if (replace) {
+      f.ctx.llm.resolveModelInfo = async () => info
+      apply(f.ctx, { thresholdTokens: 300_000 })
+      await f.engine.compactIfNeeded(f.agent, 'pressure')
+    }
+    f.effects[0]()
+    delayed.resolve(info)
+    await pending
+    assert.deepEqual(f.engine.config.modelPolicies.map(p => p.thresholdRatio), replace ? [0.3] : [])
+    f.effects[1]?.()
+    assert.deepEqual(f.engine.config.modelPolicies, [])
+  }
+})
+
 test('overlapping pressure lookups keep both exact route policies', async () => {
   const f = fixture()
   const delayed = Promise.withResolvers()

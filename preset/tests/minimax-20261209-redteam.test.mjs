@@ -29,13 +29,13 @@ import {
   ledgerText,
   SESSION_RETRIEVAL_CLOSE,
   SESSION_RETRIEVAL_OPEN,
-} from '../compaction-file-ledger-entry-20261209-audit.mjs'
+} from '../compaction-file-ledger-entry-20261214-redteam3.mjs'
 import {
   apply as applyReplyLoopGuard,
   guardLlmStream,
   LLMReplyLoopGuard,
   REPLY_LOOP_ERROR_CODE,
-} from '../reply-loop-guard-entry-20261209-audit.mjs'
+} from '../reply-loop-guard-entry-20261213-redteam2.mjs'
 import {
   apply as applySkillSearch,
   decayUsageScore,
@@ -44,9 +44,9 @@ import {
   recordSkillUsageAsync,
   renderCompactSkillCatalog,
 } from '../skill-search.mjs?release=20261209-audit'
-import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261208-parallel.mjs'
-import { apply as applyNormalizer } from '../tool-call-normalizer-entry-20261209-audit.mjs'
-import { parseJsonPreservingUnsafeIntegers } from '../tool-gateway-entry-20261209-audit.mjs'
+import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261214-redteam3.mjs'
+import { apply as applyNormalizer } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
+import { parseJsonPreservingUnsafeIntegers } from '../tool-gateway-entry-20261214-redteam3.mjs'
 import { loadEntryYaml } from './entry-schema.mjs'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
@@ -280,6 +280,38 @@ test('P1-4 redteam reply-loop-guard: detects reasoning/run-on/emoji/mark loops, 
   assert.equal(fakeLlm.stream, origStream, 'active owner dispose must restore original llm.stream')
 })
 
+test('reply guard distinguishes long rows with shared prefixes and suffixes from actual repeats', () => {
+  const row = i => `| ${'common field '.repeat(24)} | ${i} | ${'shared suffix '.repeat(24)} |\n`
+  const guard = new LLMReplyLoopGuard()
+  for (let i = 0; i < 300; i++) assert.equal(guard.feed({ type: 'text-delta', text: row(i) }), undefined)
+  assert.ok(guard.feed({ type: 'text-delta', text: row(1).repeat(256) }))
+})
+
+test('reply guard closes interrupted iterators exactly once and leaves exhausted ones alone', async () => {
+  for (const mode of ['loop', 'break', 'done']) {
+    let closed = 0
+    const stream = {
+      [Symbol.asyncIterator]() { return this },
+      next: () => ({ done: mode === 'done', value: { type: 'text-delta', text: mode === 'loop' ? 'Again. '.repeat(300) : 'ok' } }),
+      return() { closed++; return { done: true } },
+    }
+    for await (const chunk of guardLlmStream(stream)) {
+      if (mode === 'break') break
+      assert.equal(chunk.reason.failure.code, REPLY_LOOP_ERROR_CODE)
+      assert.equal(closed, 1)
+    }
+    assert.equal(closed, mode === 'done' ? 0 : 1, mode)
+  }
+})
+
+test('reply guard keeps reasoning fragments out of loop errors and recovery messages', async () => {
+  async function* source() { yield { type: 'reasoning-delta', text: 'fixture phrase. '.repeat(300) } }
+  const [end] = await Array.fromAsync(guardLlmStream(source()))
+  assert.equal(end.reason.failure.code, REPLY_LOOP_ERROR_CODE)
+  assert.match(end.reason.failure.message, /reasoning/)
+  assert.doesNotMatch(end.reason.failure.message, /fixture phrase/)
+})
+
 test('P1-4 E2E reply-loop-guard: real dsh-agent-loop cuts runaway loop mid-stream, recovers once, and bounds persistent loops', async t => {
   const { Context } = await runtime('@deepseek-ai/cordis')
   const { LlmAdapter } = await runtime('@deepseek-ai/dsh-llm')
@@ -439,6 +471,27 @@ test('P1-5 redteam dsh-lean-batch & tool-gateway: auto-paging read, non-throwing
   assert.equal(val.fanout[1].value.lines.length, 2)
 })
 
+test('browser projection keeps interactive containers, long URLs and literal labels intact', async () => {
+  const target = `/items/${'a'.repeat(240)}/end`
+  const tree = ['```yaml', '- document:', ...Array.from({ length: 40 }, (_, i) => [
+    '  - generic:', '    - group:', `      - generic [ref=c${i}] [cursor=pointer]:`,
+    `        - group [ref=f${i}] [focusable]:`, `          - text: Open record ${i}`,
+  ].join('\n')), '- link "[nth=1]" [ref=e5]:', `  - /url: ${target}`, '```'].join('\n')
+  const res = compactBrowserSnapshotText(tree)
+  assert.equal(res.compacted, true)
+  assert.deepEqual(res.text.match(/\[ref=\w+\]/g), tree.match(/\[ref=\w+\]/g))
+  assert.equal(compactBrowserSnapshotText(res.text).text, res.text)
+  assert.ok(res.text.includes(target))
+  assert.ok(res.text.includes('"[nth=1]"'))
+  const hooks = new Map()
+  applyNormalizer({ on: (key, fn) => hooks.set(key, fn) }, { compactBrowserSnapshots: true })
+  const result = await hooks.get('tools/post-execute')(
+    { name: 'mcp__fixture__browser_snapshot', parent: { token: Symbol() } }, { isError: false },
+    async () => ({ kind: 'accept', content: [{ type: 'text', text: tree }] }),
+  )
+  assert.equal(result.content[0].text, tree, 'program data stays unmodified')
+})
+
 test('P2-6 redteam browser-compact: prunes empty wrappers & cursor noise, inlines href, preserves all actionable refs', async () => {
   const rows = []
   for (let i = 1; i <= 40; i += 1) {
@@ -497,15 +550,15 @@ test('20261209-minimax lean.patch.yml wiring contract', async () => {
   const plugins = flatten(preset.config.plugins)
 
   const loopGuard = plugins.find(r => r.id === 'reply-loop-guard')
-  assert.equal(loopGuard.name, '@local/dsh-agent-preset-lean/reply-loop-guard-entry-20261209-audit.mjs')
+  assert.equal(loopGuard.name, '@local/dsh-agent-preset-lean/reply-loop-guard-entry-20261213-redteam2.mjs')
   assert.equal(loopGuard.config.maxRetriesPerStep, 1)
 
   const norm = plugins.find(r => r.id === 'tool-call-normalizer')
-  assert.equal(norm.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261209-audit.mjs')
+  assert.equal(norm.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261214-redteam3.mjs')
   assert.equal(norm.config.compactBrowserSnapshots, true)
 
   const skillSearch = plugins.find(r => r.id === 'skill-search')
-  assert.equal(skillSearch.name, '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261209-audit.mjs')
+  assert.equal(skillSearch.name, '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261214-redteam3.mjs')
   assert.equal(skillSearch.config.usageStorePath, '~/.dsh/state/lean-skill-usage.json')
 })
 

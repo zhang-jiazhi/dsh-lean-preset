@@ -253,17 +253,25 @@ test('unique MCP suffix aliases resolve, ambiguous or native-colliding ones do n
   await run(single, 'await tools.browser_navigate({ url: "x" }); return 1', [nav])
   assert.deepEqual(seen, [nav])
   const ambiguous = makeTool([mcpName, other], exec)
-  const text = await run(ambiguous, 'return await tools.browser_evaluate({})', [mcpName, other])
-  assert.match(text, /Callable in this run: mcp__playwright-mcp__browser_evaluate, mcp__playwright-persist__browser_evaluate/)
+  await assert.rejects(
+    () => run(ambiguous, 'return await tools.browser_evaluate({})', [mcpName, other]),
+    /Callable in this run: mcp__playwright-mcp__browser_evaluate, mcp__playwright-persist__browser_evaluate/,
+  )
   const colliding = makeTool([nav], exec, [nav, 'browser_navigate'])
-  assert.match(await run(colliding, 'return await tools.browser_navigate({})', [nav]), /is not a function/)
+  await assert.rejects(() => run(colliding, 'return await tools.browser_navigate({})', [nav]), /is not a function/)
 })
 
 test('failures report call accounting; empty runs explain how to return', async () => {
   const tool = makeTool(['bash'], async () => settle({ isError: true, error: { message: 'boom' } }))
-  const text = await run(tool, 'await tools.bash({ command: "x" })', ['bash'])
-  assert.match(text, /Error: batch run failed \(exception\): boom/)
-  assert.match(text, /1 tool call\(s\), 1 failed before the failure/)
+  await assert.rejects(
+    () => run(tool, 'await tools.bash({ command: "x" })', ['bash']),
+    err => {
+      assert.equal(err.name, 'BatchRunError')
+      assert.match(err.message, /Error: batch run failed \(exception\): boom/)
+      assert.match(err.message, /1 tool call\(s\), 1 failed before the failure/)
+      return true
+    },
+  )
   const empty = await run(tool, 'const x = 1', ['bash'])
   assert.match(empty, /no output: nothing was returned or logged; 0 tool call\(s\), 0 failed\. End the program with `return <value>`/)
 })
@@ -287,9 +295,15 @@ test('inner calls still running when the run times out are cancelled', async () 
       },
     },
   })
-  const text = await run(tool, 'await new Promise(() => {})', [mcpName])
+  await assert.rejects(
+    () => run(tool, 'await new Promise(() => {})', [mcpName]),
+    err => {
+      assert.equal(err.code, 'BATCH_TIMEOUT')
+      assert.match(err.message, /Last call started: mcp__playwright-mcp__browser_evaluate\. Unfinished calls were cancelled/)
+      return true
+    },
+  )
   assert.equal(innerSignal.aborted, true)
-  assert.match(text, /Last call started: mcp__playwright-mcp__browser_evaluate\. Unfinished calls were cancelled/)
 })
 
 test('argument errors name the real signature and runtime frames are trimmed', async () => {
@@ -305,8 +319,13 @@ test('argument errors name the real signature and runtime frames are trimmed', a
       },
     },
   })
-  const text = await run(tool, 'x', ['web_search'])
-  assert.match(text, /expected web_search\(queries\*: array, limit: integer\)/)
-  assert.doesNotMatch(text, /dsh-ptc-runtime|node:events/)
-  assert.match(text, /at main \(file:\/\/\/program\.ts:3:1\)/)
+  await assert.rejects(
+    () => run(tool, 'x', ['web_search']),
+    err => {
+      assert.match(err.message, /expected web_search\(queries\*: array, limit: integer\)/)
+      assert.doesNotMatch(err.message, /dsh-ptc-runtime|node:events/)
+      assert.match(err.message, /at main \(file:\/\/\/program\.ts:3:1\)/)
+      return true
+    },
+  )
 })

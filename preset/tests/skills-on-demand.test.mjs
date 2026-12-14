@@ -222,6 +222,34 @@ test('changed resource origin reloads even when the instruction body is identica
   assert.doesNotMatch(a.inbox.nextStep[0].content[0].text, /fixture\/one/)
 })
 
+test('restored sessions resume capability deltas from the last committed catalog, including prior deltas', async () => {
+  let names = ['first-skill']
+  const hooks = new Map()
+  apply({
+    on: (name, fn) => hooks.set(name, fn), tools: { register() {} },
+    skills: { list: async () => names.map(name => ({ name, description: 'fixture' })) },
+  }, { injectCapabilityManifest: true, restoreSlashGesture: false, skillIntentNudge: false })
+  const notices = async session => {
+    const messages = [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'start' }] }]
+    const decision = await hooks.get('agent/pre-step')({ agent: { session }, step: 1, messages }, async () => ({ kind: 'enter', messages }))
+    return decision.messages.slice(1)
+  }
+  const commit = (session, msg) => hooks.get('session/event')(session, session.append('user/message', msg, { surfaceOp: 'append' }))
+  const initial = fresh()
+  commit(initial, (await notices(initial))[0])
+  const recovered = restored(initial)
+  assert.deepEqual(await notices(recovered), [])
+  names = ['second-skill']
+  const [delta] = await notices(recovered)
+  assert.equal(delta?.source.kind, 'plugin:lean-capability-delta')
+  assert.match(delta.content[0].text, /新增：`second-skill`；移除：`first-skill`/)
+  commit(recovered, delta)
+  const resumed = restored(recovered)
+  assert.deepEqual(await notices(resumed), [])
+  names = ['third-skill']
+  assert.match((await notices(resumed))[0].content[0].text, /新增：`third-skill`；移除：`second-skill`/)
+})
+
 test('a restored session and a fork both reuse a version their surface already carries', async () => {
   const f = fixture()
   const a = f.agent()

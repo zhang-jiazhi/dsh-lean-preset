@@ -52,7 +52,7 @@ test('the real compaction engine commits a checkpoint carrying the file ledger',
   // Register stub read/edit tools so the real AgentLoop records successful tool/results
   // (failed UNKNOWN_TOOL calls are intentionally rolled back from the file ledger).
   const okOutput = { schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }, render: (_a, v) => [{ type: 'text', text: v.text }] }
-  ctx.tools.register({ name: 'read', description: 'read', parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'], additionalProperties: false }, output: okOutput, execute: async () => ({ text: 'ok' }) })
+  ctx.tools.register({ name: 'read', description: 'read', parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'], additionalProperties: false }, output: okOutput, execute: async ({ file_path }) => ({ text: `<path>${file_path}</path>\n<type>file</type>\n<content>\n21: function recoverKnownSnippet(value) { return value }\n\n(End of file)\n</content>` }) })
   ctx.tools.register({ name: 'edit', description: 'edit', parameters: { type: 'object', properties: { file_path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } }, required: ['file_path', 'old_string', 'new_string'], additionalProperties: false }, output: okOutput, execute: async () => ({ text: 'ok' }) })
   await ctx.plugin(TokenMeter, {})
   ctx.llm.registerAdapter(['ledger-local'], new Adapter())
@@ -75,7 +75,7 @@ test('the real compaction engine commits a checkpoint carrying the file ledger',
   await ctx.plugin({ name: 'ledger-under-test', inject: ['compaction'], apply })
 
   const { create } = await mountAgentLoopTestHarness(ctx)
-  const agent = await create('file-ledger', { provider: 'ledger-local', model: 'dialogue' })
+  const agent = await create('file-ledger', { provider: 'ledger-local', model: 'dialogue' }, { cwd: CWD })
   agent.followup({
     id: 'ledger-input',
     role: 'user',
@@ -104,6 +104,7 @@ test('the real compaction engine commits a checkpoint carrying the file ledger',
   assert.ok(summaryText.includes('src/config.ts'), 'the read path is listed relative to cwd')
   assert.ok(summaryText.includes(MODIFIED_OPEN), 'the modified ledger reached the committed summary')
   assert.ok(summaryText.includes('src/router.ts'), 'the modified path is listed')
+  assert.match(summaryText, /<working-set>[\s\S]*recoverKnownSnippet/, 'the real checkpoint carries the selected read excerpt')
 
   // The model's own output must stay recorded verbatim on the raw call record.
   assert.equal(
@@ -139,7 +140,8 @@ test('a real Cordis reload appends the ledger exactly once', async t => {
   const region = { messages: [{ role: 'user', content: [{ type: 'text', text: 'region '.repeat(400) }] }] }
   const session = {
     header: { cwd: process.cwd() },
-    own: [{ type: 'tool/call', seq: 0, data: { name: 'read', arguments: JSON.stringify({ file_path: `${process.cwd()}/a.ts` }) } }],
+    own: [{ type: 'tool/call', seq: 0, data: { callId: 'r', name: 'read', arguments: JSON.stringify({ file_path: `${process.cwd()}/a.ts` }) } },
+      { type: 'tool/result', seq: 1, data: { callId: 'r', isError: false } }],
     ownEvents() { return this.own },
     isOwnSeq: () => true,
   }

@@ -60,7 +60,9 @@ const config = {
 test('a real delegation child can call subagent through the gateway; the parent cannot', async () => {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  for (const name of ['bash', 'subagent']) ctx.tools.register(definition(name))
+  const delegate = definition('subagent')
+  ctx.tools.register(definition('bash'))
+  ctx.tools.register(delegate)
   await ctx.plugin({ name: 'child-gateway-bootstrap', inject: bootstrapPlugin.inject, apply: bootstrapPlugin.apply }, config)
   await ctx.plugin({ name: 'child-gateway-tool', inject: gatewayPlugin.inject, apply: gatewayPlugin.apply }, {})
   ctx.llm.registerAdapter(['parent-gateway-fixture'], new Adapter(true))
@@ -82,9 +84,18 @@ test('a real delegation child can call subagent through the gateway; the parent 
   const visible = async agent => [...(await captureTools(ctx.tools, agent)).view(agent).keys()].sort()
   assert.deepEqual(await visible(child), ['bash', 'tool_gateway'], 'the child catalog hides subagent')
   assert.deepEqual(await visible(parent), ['bash', 'subagent', 'tool_gateway'], 'the parent keeps subagent resident')
+  const step = await captureTools(ctx.tools, parent)
+  try {
+    const projected = step.view(parent).get('subagent')
+    assert.match(projected.description, /omit provider, model and reasoning_effort together/)
+    assert.match(projected.description, /list_subagent_models/)
+    assert.equal(delegate.description, 'subagent')
+    assert.deepEqual(projected.parameters, delegate.parameters)
+  } finally { step.dispose() }
 
   const gatewayTool = toolView(ctx.tools).visible.get('tool_gateway')
   assert.ok(gatewayTool)
+  assert.match(gatewayTool.description, /configured routing.*list_subagent_models/)
   const call = agent => gatewayTool.execute(
     { action: 'call', name: 'subagent', input: {} },
     { agent, signal: new AbortController().signal },

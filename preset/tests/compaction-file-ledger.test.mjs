@@ -49,7 +49,11 @@ function fixture(config = {}, { summarize } = {}) {
     hooks.get('session/event')?.(target, event)
     return event
   }
-  const call = (target, name, args) => emit(target, 'tool/call', { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) })
+  const call = (target, name, args) => {
+    const callId = `receipt-${target.own.length}`
+    emit(target, 'tool/call', { callId, name, arguments: typeof args === 'string' ? args : JSON.stringify(args) })
+    emit(target, 'tool/result', { callId, isError: false, meta: name === 'apply_patch' ? { stopped: false } : {} })
+  }
   // A region large enough to leave real headroom over the tiny model summary:
   // the plugin spends only what is left, so an empty region would attach
   // nothing by design.
@@ -115,8 +119,10 @@ test('rebuilds the ledger from ownEvents when the session is restored cold', asy
   const s = f.session()
   // History committed before this plugin mounted: no session/event is emitted.
   s.own.push(
-    { type: 'tool/call', seq: 0, data: { name: 'read', arguments: JSON.stringify({ file_path: `${CWD}/restored.ts` }) } },
-    { type: 'tool/call', seq: 1, data: { name: 'write', arguments: JSON.stringify({ file_path: `${CWD}/written.ts`, content: 'x' }) } },
+    { type: 'tool/call', seq: 0, data: { callId: 'r', name: 'read', arguments: JSON.stringify({ file_path: `${CWD}/restored.ts` }) } },
+    { type: 'tool/result', seq: 1, data: { callId: 'r', isError: false } },
+    { type: 'tool/call', seq: 2, data: { callId: 'w', name: 'write', arguments: JSON.stringify({ file_path: `${CWD}/written.ts`, content: 'x' }) } },
+    { type: 'tool/result', seq: 3, data: { callId: 'w', isError: false } },
   )
   const result = await f.compact(s)
   const text = result.summary.at(-1).text
@@ -261,7 +267,8 @@ test('a reloaded generation does not append the ledger twice', async () => {
   apply(ctx, {})
   apply(ctx, {})
   const session = { header: { cwd: CWD }, own: [], ownEvents() { return this.own }, isOwnSeq: () => true }
-  session.own.push({ type: 'tool/call', seq: 0, data: { name: 'read', arguments: JSON.stringify({ file_path: `${CWD}/a.ts` }) } })
+  session.own.push({ type: 'tool/call', seq: 0, data: { callId: 'r', name: 'read', arguments: JSON.stringify({ file_path: `${CWD}/a.ts` }) } },
+    { type: 'tool/result', seq: 1, data: { callId: 'r', isError: false } })
   const result = await engine.summarize(
     { messages: [{ role: 'user', content: [{ type: 'text', text: 'region '.repeat(400) }] }] },
     { session },

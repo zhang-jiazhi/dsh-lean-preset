@@ -10,7 +10,7 @@
  *    test/build runner, or mutating flag returns `false` (exclusive barrier).
  *  - Only provably read-only inspection commands return `true`.
  */
-import { scanShell } from './write-guard.mjs?release=20261130-opt11-fix1'
+import { scanShell } from './write-guard.mjs?release=20261213-redteam2'
 
 const MAX_COMMAND_CHARS = 4096
 

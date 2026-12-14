@@ -61,6 +61,7 @@ export function apply(ctx, config) {
 
   ctx.tools.register({
     name: 'bash',
+    host: 'bound',
     description: [
       'Run commands in a bash shell (Git Bash on Windows)',
       '* When invoking this tool, the contents of the "command" parameter does NOT need to be XML-escaped.',
@@ -93,21 +94,50 @@ export function apply(ctx, config) {
       } catch {
         shell = await ctx.subprocess.resolveExecutable('bash', undefined, exec?.signal)
       }
+      const wd = exec?.agent?.ctx?.get?.('workingDirectory') ?? ctx.get?.('workingDirectory')
+      let liveCwd
+      try {
+        const dir = exec?.agent?.session && typeof wd?.get === 'function' ? wd.get(exec.agent.session) : undefined
+        if (typeof dir === 'string' && dir.length > 0) liveCwd = dir
+      } catch { /* fall back to session.header.cwd */ }
       const workdir = typeof args.workdir === 'string' && args.workdir.length > 0
         ? args.workdir
-        : exec?.agent?.session?.header?.cwd
-      const signal = exec?.signal
-      const handle = ctx.subprocess.spawn({
-        argv: [shell, '-c', args.command],
-        cwd: workdir ?? process.cwd(),
-        stdio: {
-          stdin: 'ignore',
-          stdout: { maxBytes: maxOutputBytes },
-          stderr: { maxBytes: maxOutputBytes },
-        },
-        ...signal !== undefined ? { signal } : {},
-        graceMs: 3000,
-      })
+        : (liveCwd ?? exec?.agent?.session?.header?.cwd)
+      const controller = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort(new Error(`timed out after ${String(timeoutMs)} ms`))
+      }, timeoutMs)
+      let onCallerAbort
+      if (exec?.signal !== undefined) {
+        if (exec.signal.aborted) controller.abort(exec.signal.reason)
+        else {
+          onCallerAbort = () => controller.abort(exec.signal.reason)
+          exec.signal.addEventListener('abort', onCallerAbort, { once: true })
+        }
+      }
+      const cleanup = () => {
+        clearTimeout(timer)
+        if (onCallerAbort !== undefined) exec?.signal?.removeEventListener('abort', onCallerAbort)
+      }
+      let handle
+      try {
+        handle = ctx.subprocess.spawn({
+          argv: [shell, '-c', args.command],
+          cwd: workdir ?? process.cwd(),
+          stdio: {
+            stdin: 'ignore',
+            stdout: { maxBytes: maxOutputBytes },
+            stderr: { maxBytes: maxOutputBytes },
+          },
+          signal: controller.signal,
+          graceMs: 3000,
+        })
+      } catch (error) {
+        cleanup()
+        throw new Error(`bash spawn failed: ${String(error)}`)
+      }
       let outcome
       try {
         outcome = await handle.done
@@ -115,6 +145,8 @@ export function apply(ctx, config) {
         // A spawn-level failure (bad executable, EPERM) surfaces as a throw,
         // which the runtime turns into an isError result.
         throw new Error(`bash spawn failed: ${String(error)}`)
+      } finally {
+        cleanup()
       }
       let stdout = ''
       let stderr = ''
@@ -126,6 +158,9 @@ export function apply(ctx, config) {
       }
       const text = [stdout, stderr].filter((part) => part.length > 0).join('\n')
       const tail = text.length > 0 ? text : `exit code: ${outcome.exitCode} (no output)`
+      if (timedOut) {
+        return { text: `${tail}\n[timeout: command timed out after ${String(timeoutMs)} ms]` }
+      }
       if (outcome.exitCode !== 0) {
         // Non-zero exit is a reported failure, not a throw: the model sees the
         // command output plus the standard [exit code: N] marker, matching

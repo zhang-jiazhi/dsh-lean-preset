@@ -30,7 +30,7 @@ async function fixture(t, text = 'const answer = 41;\nconst other = 2;\n', confi
   ctx.provide('workingDirectory', { async ensure() { return root } })
   const fs = await runtime('@deepseek-ai/dsh-fs-local')
   await ctx.plugin(fs.default ?? fs, { cwd: root })
-  const toolFs = await import('../tool-fs-context-entry-20261129-opt2.mjs')
+  const toolFs = await import('../tool-fs-context-entry-20261213-redteam2.mjs')
   await ctx.plugin(toolFs, { readImage: false, applyPatch: false, ...config })
   const harness = await mountAgentLoopTestHarness(ctx)
   const agent = await harness.create('edit-context-' + randomUUID(), {}, { cwd: root })

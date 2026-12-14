@@ -1149,6 +1149,7 @@ export function apply(ctx, rawConfig = {}) {
         closed: false,
         initialPrompt: undefined,
         parentReasoningEffort: undefined,
+        reasoningEffortCap: undefined,
         uncommittedClaimed: [],
         lastTurnSignal: undefined,
         triedKeys: new Set(),
@@ -1266,14 +1267,14 @@ export function apply(ctx, rawConfig = {}) {
     return health.resolveEffectiveEffort(llm, route, requested, signal)
   }
 
-  const resolveEffortSyncForRoute = (route, parentReasoningEffort) => {
+  const resolveEffortSyncForRoute = (route, parentReasoningEffort, effortCap = undefined) => {
     const policy = effectivePolicy()
-    const requested = resolveConfiguredEffort(route, {
+    const requested = capEffortLevel(resolveConfiguredEffort(route, {
       priorityOrder: policy.priorityOrder,
       modelReasoningEfforts: policy.modelReasoningEfforts,
       defaultReasoningEffort: policy.defaultReasoningEffort,
       parentReasoningEffort,
-    })
+    }), effortCap)
     if (requested === undefined) return undefined
     const cap = health.peekCapability(route)
     if (cap !== undefined) {
@@ -1327,6 +1328,7 @@ export function apply(ctx, rawConfig = {}) {
         chosenKey: explicitKey,
         label,
         parentReasoningEffort,
+        effortCap: isReadOnlySubagentTask(args) ? config.readonlyReasoningEffort : undefined,
       }
       pendingExplicit.push(ticket)
       try {
@@ -1396,6 +1398,7 @@ export function apply(ctx, rawConfig = {}) {
       initialPrompt: typeof baseArgs.prompt === 'string' ? baseArgs.prompt : undefined,
       parentReasoningEffort,
       desiredReasoningEffort: isNativeDefaultOnly ? desiredEffort : undefined,
+      effortCap,
     }
     pendingAuto.push(ticket)
 
@@ -1452,6 +1455,7 @@ export function apply(ctx, rawConfig = {}) {
       if (matched?.kind === 'explicit') {
         state.explicit = !config.failoverExplicitRoute
         state.parentReasoningEffort = matched.ticket.parentReasoningEffort ?? fallbackParentEffort
+        state.reasoningEffortCap = matched.ticket.effortCap
         const targetRoute = optionRoute ?? (current ? { provider: current.provider, model: current.model } : undefined)
         const targetEffort = agent.options?.reasoningEffort ?? current?.reasoningEffort
         if (
@@ -1476,6 +1480,7 @@ export function apply(ctx, rawConfig = {}) {
         state.explicit = false
         state.initialPrompt = matched.ticket.initialPrompt
         state.parentReasoningEffort = matched.ticket.parentReasoningEffort ?? fallbackParentEffort
+        state.reasoningEffortCap = matched.ticket.effortCap
         const targetRoute = optionRoute ?? (current ? { provider: current.provider, model: current.model } : undefined)
         const targetEffort = agent.options?.reasoningEffort ?? matched.ticket.desiredReasoningEffort
         if (
@@ -1599,7 +1604,9 @@ export function apply(ctx, rawConfig = {}) {
       return next()
     }
 
-    const nextEffort = await resolveEffortForRoute(llm, nextRoute, state.parentReasoningEffort, signal)
+    const nextEffort = await resolveEffortForRoute(
+      llm, nextRoute, state.parentReasoningEffort, signal, state.reasoningEffortCap,
+    )
     const reason = shortFailureReason(failure)
     state.armedFailover = {
       turn,
@@ -1701,7 +1708,7 @@ export function apply(ctx, rawConfig = {}) {
     state.readyFailover = {
       fromRoute: currentRoute,
       nextRoute,
-      nextEffort: resolveEffortSyncForRoute(nextRoute, state.parentReasoningEffort),
+      nextEffort: resolveEffortSyncForRoute(nextRoute, state.parentReasoningEffort, state.reasoningEffortCap),
       reason: shortFailureReason(error),
     }
   }, { global: true })

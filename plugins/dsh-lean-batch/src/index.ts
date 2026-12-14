@@ -28,8 +28,10 @@
  */
 
 import * as nodeModule from 'node:module'
+import { randomUUID } from 'node:crypto'
 import { isAbsolute, relative as relativePath, resolve as resolvePath } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import { IncompleteReadError, receiptMeta, wholeRead } from './dispatch-result.js'
 
 /** `stripTypeScriptTypes` 在宿主 Node 版本上可能存在也可能不存在，按可选能力探测。 */
 const { stripTypeScriptTypes } = nodeModule as typeof nodeModule & {
@@ -40,10 +42,6 @@ const { stripTypeScriptTypes } = nodeModule as typeof nodeModule & {
 const DEFAULT_TIMEOUT_MS = 120_000
 /** Upper bound accepted from the model, matching the released Node runtime's cap. */
 const MAX_TIMEOUT_MS = 600_000
-/** Maximum bytes assembled by auto-paging `read` inside batch (MiniMax PTC 8 MiB budget). */
-const BATCH_READ_FULL_MAX_BYTES = 8 * 1024 * 1024
-/** Maximum follow-up pages fetched by auto-paging `read` (168 * 50KB > 8 MiB host page cap). */
-const BATCH_READ_MAX_PAGES = 168
 
 /** Stable cordis plugin name. */
 export const name = 'lean-batch'
@@ -96,6 +94,7 @@ interface ExecLike {
 interface ToolResultLike {
   isError?: boolean
   error?: { message?: string }
+  meta?: unknown
   content?: unknown[]
   value?: unknown
 }
@@ -104,7 +103,7 @@ interface ToolResultLike {
 interface BatchResult {
   additionalContexts?: unknown[]
   concluded?: boolean
-  results?: Array<{ result?: ToolResultLike }>
+  results?: Array<{ callId?: string; result?: ToolResultLike }>
 }
 
 /** `ctx.tools` 中本插件用到的表面。 */
@@ -115,11 +114,24 @@ export interface ToolsService {
   execute(request: unknown): Promise<BatchResult>
 }
 
-/** 一次 PTC 运行的结果。 */
+/** 0.2.3-alpha.4+ `result.output` 块（`inspect(...)` / `console.log(...)`）。 */
+interface RunOutputBlock {
+  type?: string
+  text?: string
+}
+
+/** 一次 PTC 运行的结果（兼容 alpha.4 `output[]` 与旧版 `logs[]`）。 */
 interface RunResultLike {
   logs?: string[]
+  output?: RunOutputBlock[]
+  outputTruncated?: boolean
   value?: unknown
   error?: { kind?: string; message?: string }
+}
+
+/** 宿主运行期工作目录服务（可选，兼容 `workspace-root/change`）。 */
+interface WorkingDirectoryLike {
+  get?(session: unknown): string | undefined
 }
 
 /** `ctx.ptcRuntime` 中本插件用到的表面。 */
@@ -131,6 +143,22 @@ export interface PtcRuntime {
 
 /** 本插件运行所需的宿主上下文。 */
 export type BatchContext = Context & { tools: ToolsService; ptcRuntime?: PtcRuntime }
+
+/**
+ * 宿主工具执行层通过抛错判定 `isError: true`（如 `dsh-tool-registry-ptc` 的
+ * `CodeRunFailedError`）。batch 运行失败/超时/中断必须抛出结构化错误，防止
+ * `dsh-tools` 与 `tool_gateway` 将失败结果误标为成功。
+ */
+export class BatchRunError extends Error {
+  code: string
+  kind: string
+  constructor(message: string, kind = 'failure') {
+    super(message)
+    this.name = 'BatchRunError'
+    this.kind = kind
+    this.code = kind === 'timeout' ? 'BATCH_TIMEOUT' : kind === 'abort' ? 'BATCH_ABORTED' : 'BATCH_RUN_FAILED'
+  }
+}
 
 /** 带工具名标记的执行期错误：程序内据此 `catch (e) { e.toolName }` 重试。 */
 interface ToolCallFailure extends Error {
@@ -153,7 +181,7 @@ const DESCRIPTION = [
   '',
   'Run one program that calls this session\'s visible tools; only the program\'s output reaches the conversation. `code` is an async TypeScript/JavaScript function body, not a task description: write top-level statements with `await`/`return`.',
   '',
-  'Use it when the intermediate results are LARGE and you do NOT need to read them: the program aggregates inside, so only its output reaches the conversation. Measured on this deployment (2026-09-25): folding `add -> dev_stage_call x3 -> demote` went 5 steps / 25,152 chars down to 2 steps / 1,152 chars (-95% context), while folding 3 browser_eval whose results totalled 458 chars saved 7%. So the trigger is result SIZE, not call COUNT: many items or same-tool-type alone is not a reason. Do NOT use it when one composed call already finishes the work (measured: a 3-file extract costs 723 chars as one targeted `bash` versus 133,764 as three `read`, and batch costs 1,694 for that same job), nor when you must read each intermediate result to decide the next step.',
+  'Use batch for LARGE intermediate results you can filter or aggregate in code. Prefer native parallel calls for a few small independent lookups, or one composed call for a targeted extraction. Result size and dependencies matter more than call count. End the program if the next step needs model judgment. For dependent steps, check both dispatch success and the tool-specific outcome.',
   '',
   'Calling tools: use the EXACT names and argument schemas in YOUR OWN catalog, e.g. `tools.bash({ command, description })`; for hyphenated MCP names use bracket notation: `tools["mcp__playwright-mcp__browser_navigate"]({ url: "http://localhost/" })`. When several similar MCP servers are visible, call the one selected for this task; do not substitute another provider. Arguments must be lossless JSON (strings, numbers, booleans, arrays, plain objects): pass code as a string, never a function. Only visible tools exist on `tools`; invoke hidden tools via `tools.tool_gateway({ action: "call", name, input })`. Do not enumerate `Object.keys(tools)` or run capability probes. Await state-changing calls sequentially.',
   '',
@@ -162,7 +190,7 @@ const DESCRIPTION = [
   'RETURN VALUES are structured tool values, NOT the rendered text of direct calls. Use these contracts without probing:',
   '  `bash`  → `{ kind: "foreground", stdout: { text, truncated }, stderr: { text }, exitCode, timedOut }`: use `r.stdout.text.trim()` and check `exitCode`. (`kind: "background" | "promoted"` returns a `jobId` instead.)',
   '  `glob`  → `{ root, paths, incomplete? }`: `r.paths`. `pattern: "/*.md"` = top level of `path` only, `"*.md"` = recursive basename match.',
-  '  `read`  → `{ path, offset, lines: [{ number, text }], totalLines }`: `r.lines.map(l => l.text).join("\\n")` (auto-pages to 8MiB).',
+  '  `read`  → `{ path, offset, lines: [{ number, text }], totalLines }`. Whole reads auto-page to 8MiB; caps return `complete:false,nextOffset`; page errors throw (`safeTools`: `ok:false,partial`).',
   '  `grep`  → `{ matches: [{ path, lineNumber, line }], incomplete? }`: count with `r.matches.length`.',
   '  MCP tools → `{ content: [...], structuredContent? }`: text is `r.content.filter(b => b.type === "text").map(b => b.text).join("\\n")`. Browser text may wrap the value in Markdown (`### Result` …); extract markers with an unanchored regex such as `/TOTAL=(\\d+)/` rather than `JSON.parse` on the whole text.',
   '  Other non-MCP tools (e.g. `cordis_inspect_query`) → the canonical object itself, often `r.data` or `r.structuredContent`; do not assume a `{ content }` envelope. If a property is undefined, inspect `r` with `console.log(Object.keys(r))` inside the program instead of guessing.',
@@ -170,22 +198,22 @@ const DESCRIPTION = [
 ].join('\n')
 
 /**
- * REPL（persistent / in-memory executionMode）版文案。
+ * REPL / scoped-repl（persistent-in-memory executionMode）版文案。
  *
- * 宿主事实：REPL 不支持顶层 `return`（ptc-runtime-node/src/persistent.ts:289），
- * 完成值来自最后一个表达式的求值结果（PtcRunRequest.program 文档，types.ts:76）。
- * 所以只改会教坏模型的句子：输出改说"末表达式"，其余（工具调用约定、返回值
- * 形状）逐字保留。
+ * 宿主事实：0.2.3-alpha.4 默认 `programFormat === 'scoped-repl'`（严格模式 REPL），
+ * 均不支持顶层 `return`（会抛 SyntaxError）；输出通过 `inspect(...values)`、
+ * `console.log(...)` 或末表达式返回。
  */
 const DESCRIPTION_REPL = DESCRIPTION
-  .replace('只有 console.log/return 的内容返回给你。', '只有 console.log/末表达式 的内容返回给你。')
+  .replace('只有 console.log/return 的内容返回给你。', '只有 inspect/末表达式 的内容返回给你。')
   .replace(
     "Run one program that calls this session's visible tools; only the program's output reaches the conversation. `code` is an async TypeScript/JavaScript function body, not a task description: write top-level statements with `await`/`return`.",
-    "Run one program that calls this session's visible tools; only the program's output reaches the conversation. `code` is a TypeScript REPL program, not a task description: write top-level statements with `await`; top-level `return` is NOT supported (it is a syntax error) — emit output with `console.log(...)` or a final lossless JSON expression.",
+    "Run one program calling this session's visible tools; only its output enters the conversation. `code` is a TypeScript REPL program: top-level `await` works, top-level `return` is a syntax error — emit via `inspect(...)` or a final JSON expression.",
   )
-  .replace('Output: `return` a JSON value and/or `console.log(...)`.', 'Output: end the program with a final JSON expression and/or `console.log(...)`.')
+  .replace('Output: `return` a JSON value and/or `console.log(...)`.', 'Output: `inspect(...)` and/or a final JSON expression.')
   .replace('When one batch already returns the requested aggregate, return it directly;', 'When one batch already produces the requested aggregate, emit it directly;')
   .replace('RETURN VALUES are structured tool values', 'RESULT VALUES are structured tool values')
+  .replace('console.log(Object.keys(r))', 'inspect(Object.keys(r))')
 
 /**
  * Resolve the gate that the hosting preset actually applied to this agent.
@@ -316,19 +344,29 @@ const ARGUMENT_FIXER = '((raw) => { const fix = (v) => typeof v === "function" ?
 const ARGUMENT_PRELUDE = `tools = ${ARGUMENT_FIXER}(tools); if (typeof safeTools !== "undefined") safeTools = ${ARGUMENT_FIXER}(safeTools); `
 
 /**
- * REPL 模式的前置修正。
+ * REPL / scoped-repl 模式的前置修正。
  *
- * 宿主用 `Object.defineProperty(repl.context, 'tools', { configurable: true, value })`
- * 暴露绑定，没有 writable（ptc-runtime-node/src/persistent-process.ts:108）；
- * REPL 里 `tools = ...` 在非严格模式下静默无效（本会话用 node:repl 复现：
- * 赋值后仍是原对象）。这里改用 defineProperty 替换这个 configurable 属性，
- * 既绕开只读赋值，又保持顶层末表达式作为完成值的语义（不包 IIFE，避免
- * 末表达式值被函数返回值吞掉）。
+ * 宿主用 `Object.defineProperty(globalThis, 'tools', { configurable: true, enumerable: true, value })`
+ * 暴露只读绑定；在 `scoped-repl` 严格模式下 `tools = ...` 会直接抛 TypeError，
+ * 在非严格 `repl` 下静默无效。改用 defineProperty 原位替换 configurable 属性，
+ * 在 `repl` 与 `scoped-repl` 下均保持只读语义与顶层末表达式完成值。
  */
-const ARGUMENT_PRELUDE_REPL = `Object.defineProperty(globalThis, "tools", { configurable: true, value: ${ARGUMENT_FIXER}(globalThis.tools) }); if (globalThis.safeTools) Object.defineProperty(globalThis, "safeTools", { configurable: true, value: ${ARGUMENT_FIXER}(globalThis.safeTools) }); `
+const ARGUMENT_PRELUDE_REPL = `Object.defineProperty(globalThis, "tools", { configurable: true, enumerable: true, value: ${ARGUMENT_FIXER}(globalThis.tools) }); if (globalThis.safeTools) Object.defineProperty(globalThis, "safeTools", { configurable: true, enumerable: true, value: ${ARGUMENT_FIXER}(globalThis.safeTools) }); `
 
-/** 宿主运行时使用的程序格式。 */
-export type ProgramFormat = 'function-body' | 'repl'
+/** 宿主运行时使用的程序格式（0.2.3-alpha.4 默认 `scoped-repl`）。 */
+export type ProgramFormat = 'function-body' | 'repl' | 'scoped-repl'
+
+/** 判断是否为 REPL 语法格式（`repl` 与 `scoped-repl` 均禁用顶层 return 且绑定只读）。 */
+export function isReplFormat(format: unknown): boolean {
+  return format === 'repl' || format === 'scoped-repl'
+}
+
+/** 解析宿主 `ptcRuntime.programFormat` 为规范枚举值。 */
+export function resolveProgramFormat(raw: unknown): ProgramFormat {
+  if (raw === 'scoped-repl') return 'scoped-repl'
+  if (raw === 'repl') return 'repl'
+  return 'function-body'
+}
 
 /**
  * Program text as the runtime should see it.
@@ -342,7 +380,7 @@ export function normalizeProgram(code: unknown, format: ProgramFormat = 'functio
   // Cloudflare codemode's normalizeCode); a fence is a syntax error otherwise.
   const fenced = /^\s*```(?:js|javascript|ts|typescript|jsx|tsx)?[^\S\n]*\n([\s\S]*?)\n?```\s*$/.exec(code)
   const body = fenced === null ? code : fenced[1]
-  const repl = format === 'repl'
+  const repl = isReplFormat(format)
   return (repl ? ARGUMENT_PRELUDE_REPL : ARGUMENT_PRELUDE) + invokeBareFunction(bracketHyphenatedNames(body), repl)
 }
 
@@ -473,6 +511,31 @@ function trimStack(message: string): string {
 }
 
 /**
+ * Extract printed output text from either 0.2.3-alpha.4 `result.output[]`
+ * (produced by `inspect(...)` / `console.log(...)`) or legacy `result.logs[]`.
+ */
+function extractPrintedOutput(result: RunResultLike): string {
+  if (Array.isArray(result.output) && result.output.length > 0) {
+    const chunks: string[] = []
+    for (const block of result.output) {
+      if (block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+        chunks.push(block.text)
+      }
+    }
+    const joined = chunks.join('').replace(/\n$/, '')
+    if (joined.length > 0) {
+      return result.outputTruncated === true ? `${joined}\n[output truncated]` : joined
+    }
+  }
+  const logs = Array.isArray(result.logs) ? result.logs : []
+  if (logs.length > 0) {
+    const joined = logs.join('\n')
+    return result.outputTruncated === true ? `${joined}\n[output truncated]` : joined
+  }
+  return result.outputTruncated === true ? '[output truncated]' : ''
+}
+
+/**
  * Render a settled run as the text the model receives.
  * @param result - runtime outcome.
  * @param stats - dispatch accounting for diagnostics.
@@ -485,8 +548,9 @@ function renderRun(
   format: ProgramFormat = 'function-body',
 ): string {
   const sections: string[] = []
-  const logs = Array.isArray(result.logs) ? result.logs : []
-  if (logs.length > 0) sections.push(logs.join('\n'))
+  const printed = extractPrintedOutput(result)
+  if (printed.length > 0) sections.push(printed)
+  const repl = isReplFormat(format)
   const tally = `${String(stats.calls)} tool call(s), ${String(stats.failed)} failed`
   if (result.error !== undefined) {
     const kind = result.error.kind ?? 'failure'
@@ -500,11 +564,11 @@ function renderRun(
     }
     sections.push(lines.join('\n'))
   } else if (result.value !== undefined) {
-    sections.push(`${format === 'repl' ? 'Value' : 'Return value'}:\n${JSON.stringify(result.value, null, 2)}`)
+    sections.push(`${repl ? 'Value' : 'Return value'}:\n${JSON.stringify(result.value, null, 2)}`)
   }
   if (sections.length === 0) {
-    return format === 'repl'
-      ? `(batch completed with no output: nothing was printed and the final expression was undefined; ${tally}. End the program with a final JSON expression or \`console.log(...)\`.)`
+    return repl
+      ? `(batch completed with no output: nothing was printed and the final expression was undefined; ${tally}. Emit output with \`inspect(...)\` or end with a final JSON expression.)`
       : `(batch completed with no output: nothing was returned or logged; ${tally}. End the program with \`return <value>\`.)`
   }
   return sections.join('\n\n')
@@ -515,12 +579,21 @@ function renderRun(
  * @param ctx - host context carrying `tools` and `ptcRuntime`.
  */
 export function apply(ctx: BatchContext): void {
-  // programFormat 是宿主 runtime 的既定属性（ptc-runtime-node/src/index.ts:45：
-  // in-memory → 'repl'，其余 → 'function-body'）。注册文案与执行共用同一判定。
-  const programFormat: ProgramFormat = ctx.ptcRuntime?.programFormat === 'repl' ? 'repl' : 'function-body'
+  // programFormat 是宿主 runtime 的既定属性（0.2.3-alpha.4 默认 'scoped-repl'，
+  // 旧版 in-memory 为 'repl'，per-call 为 'function-body'）。注册文案与执行共用同一判定。
+  const programFormat: ProgramFormat = resolveProgramFormat(ctx.ptcRuntime?.programFormat)
+  const repl = isReplFormat(programFormat)
+  const liveCwdOf = (session: SessionLike | undefined): string | undefined => {
+    try {
+      const wd = (ctx as unknown as { get?(key: string): unknown }).get?.('workingDirectory') as WorkingDirectoryLike | undefined
+      const dir = session !== undefined ? wd?.get?.(session) : undefined
+      if (typeof dir === 'string' && dir.length > 0) return dir
+    } catch { /* fall back to header.cwd */ }
+    return session?.header?.cwd
+  }
   ctx.tools.register({
     name: 'batch',
-    description: programFormat === 'repl' ? DESCRIPTION_REPL : DESCRIPTION,
+    description: repl ? DESCRIPTION_REPL : DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
@@ -530,8 +603,8 @@ export function apply(ctx: BatchContext): void {
         },
         code: {
           type: 'string',
-          description: programFormat === 'repl'
-            ? 'TypeScript REPL program. Top-level `await` and declarations are available; top-level `return` is not. Output comes from `console.log(...)` or the final expression.'
+          description: repl
+            ? 'TypeScript REPL program (top-level `await` ok, top-level `return` is a syntax error). Emit via `inspect(...)` or final expression.'
             : 'Body of an async TypeScript/JavaScript function. Top-level `await` and `return` are available.',
         },
         timeoutMs: {
@@ -566,6 +639,45 @@ export function apply(ctx: BatchContext): void {
       let dispatched = 0
       let lastTool: string | undefined
       let failed = 0
+      const parentCallId = typeof exec.callId === 'string' && exec.callId ? exec.callId : `batch-${randomUUID()}`
+      // 初始调用和续页走同一调度、审批与事件通路；start 和结算共享父/子标识。
+      const dispatch = async (toolName: string, logged: unknown, schema: ToolSchema): Promise<ToolResultLike> => {
+        if (innerSignal.aborted) throw Object.assign(new Error('batch run already settled or cancelled'), { toolName })
+        const subCallId = `${parentCallId}:batch:${++dispatched}`
+        lastTool = toolName
+        const session = exec.agent?.session
+        const trace = { rootCallId: exec.rootCallId ?? parentCallId, parentCallId, subCallId, name: toolName, arguments: logged }
+        session?.append?.('tool/ptc-dispatch-start', trace)
+        const unknown = (detail: string): never => {
+          failed++
+          session?.append?.('tool/ptc-dispatch', { ...trace, isError: true, meta: { leanDispatchOutcome: 'unknown' } })
+          throw Object.assign(new Error(`tool "${toolName}" outcome unknown: ${detail}; inspect before retrying`), { toolName })
+        }
+        let settledBatch: BatchResult
+        try {
+          settledBatch = await ctx.tools.execute({ calls: [{ id: subCallId, name: toolName, arguments: JSON.stringify(logged ?? {}) }],
+            ...(exec.agent === undefined ? {} : { agent: exec.agent }), signal: innerSignal })
+        } catch (cause) {
+          const failure = cause as (ToolCallFailure & { partial?: BatchResult }) | undefined
+          const partial = failure?.partial, known = partial?.results?.find(entry => entry.callId === subCallId)
+          if (!known?.result) return unknown((failure?.cause as Error | undefined)?.message ?? failure?.message ?? 'no execution receipt')
+          settledBatch = { ...partial, results: [known] }
+        }
+        for (const context of settledBatch?.additionalContexts ?? []) exec.deferContext?.(context)
+        if (settledBatch?.concluded === true) exec.concludeTurn?.()
+        const entry = settledBatch?.results?.[0], result = entry?.result
+        if (!result || typeof result !== 'object' || Array.isArray(result) || (entry?.callId !== undefined && entry.callId !== subCallId)) return unknown('missing matching canonical tool result')
+        const isError = result.isError === true || result.error !== undefined
+        const meta = receiptMeta(toolName, result)
+        session?.append?.('tool/ptc-dispatch', { ...trace, isError, ...(meta ? { meta } : {}), ...(result.content === undefined ? {} : { content: result.content }) })
+        if (isError) {
+          failed++
+          let message = result.error?.message ?? `tool "${toolName}" failed`
+          if (/invalid arguments/i.test(message)) message += ` — expected ${toolName}(${signatureOf(schema)})`
+          throw Object.assign(new Error(message), { toolName })
+        }
+        return result
+      }
       const functions: Record<string, (rawArgs: unknown) => Promise<unknown>> = Object.create(null)
       for (const schema of schemas) {
         const toolName = schema.name
@@ -575,183 +687,17 @@ export function apply(ctx: BatchContext): void {
         // capabilities it never unlocked by writing one program.
         if (!authorized.has(toolName)) continue
         functions[toolName] = async (rawArgs: unknown): Promise<unknown> => {
-          if (settled.signal.aborted) throw Object.assign(new Error('batch run already settled'), { toolName })
-          dispatched += 1
-          lastTool = toolName
-          const subCallId = `${String(exec.callId)}:batch:${String(dispatched)}`
           let logged: unknown = repairArguments(toolName, schema, rawArgs === undefined ? {} : rawArgs)
           let restore: ((value: unknown) => unknown) | undefined
           if (toolName === 'glob' && logged !== null && typeof logged === 'object' && !Array.isArray(logged)) {
-            ;({ args: logged, restore } = planGlob(logged as Record<string, unknown>, exec.agent?.session?.header?.cwd))
+            ;({ args: logged, restore } = planGlob(logged as Record<string, unknown>, liveCwdOf(exec.agent?.session)))
           }
-          const session = exec.agent?.session
-          // Sub-calls are recorded on the session stream, not just kept in the
-          // program: without this, a replay would show one `batch` call and no
-          // trace of what it actually did.
-          //
-          // [2026-09-25] 直接复用 PTC 桥的 `tool/ptc-dispatch*` 类型，而不是自造
-          // `tool/batch-dispatch*`：自造类型不在任何构建的 KNOWN_SESSION_EVENT_TYPES
-          // 里，读取侧的 fail-closed 闸门会因此拒绝**整份**历史（"unknown to this
-          // harness"）。此前靠 `{ ignorable: true }` 豁免，但那只在写入端已打上
-          // `dsh-session-ignorable-patch` 的 harness 上生效 —— 桌面版把 dsh 核心
-          // 打进签名 asar（不可改），append() 仍会丢弃该标记，于是桌面版里跑一次
-          // batch 就会把整份会话写成不可加载（2026-09-25 实测 session-7ce1abfd）。
-          // PTC 类型是 harness 内置词汇，4 棵已装版本树（0.1.6-alpha.1 ~ 0.1.7-alpha.2）
-          // 与桌面版 0.1.7-rc.2（59 个已知类型）都认；事件形状本来就和 PTC 一致，
-          // 客户端（聊天/轨迹视图）也按 subCallId/parentCallId 通用渲染成子调用。
-          // 不要再改回自带前缀或依赖 ignorable：那会把「能否加载历史」绑定到写入端实现。
-          session?.append?.('tool/ptc-dispatch-start', {
-            rootCallId: exec.rootCallId,
-            parentCallId: exec.callId,
-            subCallId,
-            name: toolName,
-            arguments: logged,
-          })
-          let settledBatch: BatchResult
-          try {
-            // 0.2 executor contract: one batch input carrying `calls[]`. The
-            // pre-0.2 single-call shape left `input.calls` undefined, so every
-            // nested call died with "Cannot read properties of undefined
-            // (reading 'map')" (observed 2026-11-01).
-            settledBatch = await ctx.tools.execute({
-              calls: [{ id: subCallId, name: toolName, arguments: JSON.stringify(logged ?? {}) }],
-              ...(exec.agent === undefined ? {} : { agent: exec.agent }),
-              // No toolSet: the executor's per-step admission set is scoped to the
-              // batch call itself and rejects the nested name ("unknown tool bash").
-              // `authorized` above already enforces the preset's gate.
-              signal: innerSignal,
-            })
-          } catch (cause) {
-            // The executor wraps a failed sub-dispatch in a generic "Tool batch
-            // execution failed" whose message hides the tool's own reason (e.g.
-            // lean's guard). Surface the cause so the failure is actionable.
-            const failure = cause as ToolCallFailure | undefined
-            const detail = (failure?.cause as { message?: string } | undefined)?.message ?? failure?.message ?? 'unknown error'
-            const error: ToolCallFailure = new Error(`tool "${toolName}" could not run: ${detail}`)
-            error.toolName = toolName
-            error.cause = cause
-            throw error
+          const { value } = await dispatch(toolName, logged, schema)
+          const input = logged as Record<string, unknown> | null
+          if (toolName === 'read' && input && input.offset === undefined && input.limit === undefined) {
+            return wholeRead(value, async offset => (await dispatch('read', { ...input, offset }, schema)).value, innerSignal)
           }
-          for (const context of settledBatch?.additionalContexts ?? []) exec.deferContext?.(context)
-          if (settledBatch?.concluded === true) exec.concludeTurn?.()
-          const result = settledBatch?.results?.[0]?.result
-          if (result === undefined) {
-            const error: ToolCallFailure = new Error(`tool "${toolName}" produced no result`)
-            error.toolName = toolName
-            throw error
-          }
-          session?.append?.('tool/ptc-dispatch', {
-            rootCallId: exec.rootCallId,
-            parentCallId: exec.callId,
-            subCallId,
-            name: toolName,
-            arguments: logged,
-            isError: result.isError === true,
-            ...(result.content === undefined ? {} : { content: result.content }),
-          })
-          if (result.isError) {
-            failed += 1
-            let message = result.error?.message ?? `tool "${toolName}" failed`
-            // Name the real signature so the model fixes the call in one retry
-            // instead of spending a run on shape discovery.
-            if (/invalid arguments/i.test(message)) message += ` — expected ${toolName}(${signatureOf(schema)})`
-            const error: ToolCallFailure = new Error(message)
-            error.toolName = toolName
-            throw error
-          }
-          if (result.value === undefined) return null
-          let finalValue: unknown = restore === undefined ? result.value : restore(result.value)
-
-          // High-cap full-file auto-paging for `read` inside batch (MiniMax PTC §3.3 / 2026-10-28):
-          // when the program calls `read({ file_path })` without explicit offset/limit and the
-          // host truncated the page, continue paging transparently up to 8 MiB inside the host
-          // while keeping every page inside the standard permission/audit pipeline.
-          if (
-            toolName === 'read'
-            && logged !== null && typeof logged === 'object' && !Array.isArray(logged)
-            && (logged as Record<string, unknown>).offset === undefined
-            && (logged as Record<string, unknown>).limit === undefined
-            && finalValue !== null && typeof finalValue === 'object'
-          ) {
-            const page = finalValue as {
-              path?: unknown
-              offset?: unknown
-              lines?: Array<{ number?: number; text?: string }>
-              totalLines?: unknown
-            }
-            if (Array.isArray(page.lines) && typeof page.totalLines === 'number' && page.lines.length > 0) {
-              const allLines = [...page.lines]
-              let byteTotal = 0
-              for (const line of allLines) byteTotal += Buffer.byteLength(String(line?.text ?? ''), 'utf8') + 1
-              let lastNum = typeof allLines[allLines.length - 1]?.number === 'number'
-                ? (allLines[allLines.length - 1].number as number)
-                : allLines.length
-              let truncatedByCap = false
-              let extraPages = 0
-              while (lastNum < page.totalLines && extraPages < BATCH_READ_MAX_PAGES && !innerSignal.aborted) {
-                if (byteTotal >= BATCH_READ_FULL_MAX_BYTES) {
-                  truncatedByCap = true
-                  break
-                }
-                extraPages += 1
-                dispatched += 1
-                const nextOffset = lastNum + 1
-                const pageArgs = { ...(logged as Record<string, unknown>), offset: nextOffset }
-                const pageCallId = `${String(exec.callId)}:batch:${String(dispatched)}`
-                session?.append?.('tool/ptc-dispatch-start', {
-                  rootCallId: exec.rootCallId,
-                  parentCallId: exec.callId,
-                  subCallId: pageCallId,
-                  name: 'read',
-                  arguments: pageArgs,
-                })
-                const nextBatch = await ctx.tools.execute({
-                  calls: [{ id: pageCallId, name: 'read', arguments: JSON.stringify(pageArgs) }],
-                  ...(exec.agent === undefined ? {} : { agent: exec.agent }),
-                  signal: innerSignal,
-                })
-                for (const context of nextBatch?.additionalContexts ?? []) exec.deferContext?.(context)
-                if (nextBatch?.concluded === true) exec.concludeTurn?.()
-                const nextResult = nextBatch?.results?.[0]?.result
-                if (nextResult !== undefined) {
-                  session?.append?.('tool/ptc-dispatch', {
-                    rootCallId: exec.rootCallId,
-                    parentCallId: exec.callId,
-                    subCallId: pageCallId,
-                    name: 'read',
-                    arguments: pageArgs,
-                    isError: nextResult.isError === true,
-                    ...(nextResult.content === undefined ? {} : { content: nextResult.content }),
-                  })
-                }
-                if (!nextResult || nextResult.isError || nextResult.value === null || typeof nextResult.value !== 'object') break
-                const nextLines = (nextResult.value as { lines?: Array<{ number?: number; text?: string }> }).lines
-                if (!Array.isArray(nextLines) || nextLines.length === 0) break
-                let pageBytes = 0
-                for (const line of nextLines) pageBytes += Buffer.byteLength(String(line?.text ?? ''), 'utf8') + 1
-                if (byteTotal + pageBytes > BATCH_READ_FULL_MAX_BYTES) {
-                  truncatedByCap = true
-                  break
-                }
-                allLines.push(...nextLines)
-                byteTotal += pageBytes
-                const nextLast = typeof nextLines[nextLines.length - 1]?.number === 'number'
-                  ? (nextLines[nextLines.length - 1].number as number)
-                  : lastNum + nextLines.length
-                if (nextLast <= lastNum) break
-                lastNum = nextLast
-              }
-              if (allLines.length > page.lines.length || truncatedByCap) {
-                finalValue = {
-                  ...(page as Record<string, unknown>),
-                  lines: allLines,
-                  ...(truncatedByCap ? { truncated: true } : {}),
-                }
-              }
-            }
-          }
-
-          return finalValue
+          return value === undefined ? null : restore === undefined ? value : restore(value)
         }
       }
 
@@ -771,12 +717,13 @@ export function apply(ctx: BatchContext): void {
               ok: false,
               toolName: typeof e?.toolName === 'string' ? e.toolName : fnName,
               error: typeof e?.message === 'string' ? e.message : String(err),
+              ...(err instanceof IncompleteReadError ? { partial: err.partial } : {}),
             }
           }
         }
       }
 
-      const cwd = exec.agent?.session?.header?.cwd
+      const cwd = liveCwdOf(exec.agent?.session)
       let result: RunResultLike
       try {
         result = await runtime.run(runtime.resolve({
@@ -800,7 +747,11 @@ export function apply(ctx: BatchContext): void {
         settled.abort('batch run settled')
       }
 
-      return renderRun(result, { calls: dispatched, failed, callable, lastTool }, programFormat)
+      const rendered = renderRun(result, { calls: dispatched, failed, callable, lastTool }, programFormat)
+      if (result.error !== undefined) {
+        throw new BatchRunError(rendered, result.error.kind ?? 'failure')
+      }
+      return rendered
     },
   })
 }

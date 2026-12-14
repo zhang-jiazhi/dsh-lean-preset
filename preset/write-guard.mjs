@@ -216,12 +216,22 @@ const scan = (command) => {
       continue
     }
     if (ch === '<' && command[i + 1] === '<') {
+      if (command[i + 2] === '<') {
+        // Here-string (`<<< word`): consume only the redirection word, never swallow the rest of the line.
+        flushWord()
+        let j = i + 3
+        while (command[j] === ' ' || command[j] === '\t') j += 1
+        const hs = readWord(j)
+        i = hs.next
+        continue
+      }
       let j = i + 2
       const stripTabs = command[j] === '-'
       if (stripTabs) j += 1
       while (command[j] === ' ' || command[j] === '\t') j += 1
       const delimiter = readWord(j)
       const lineEnd = command.indexOf('\n', delimiter.next)
+      const headerTail = lineEnd >= 0 ? command.slice(delimiter.next, lineEnd) : command.slice(delimiter.next)
       let body = ''
       let after = command.length
       if (lineEnd >= 0) {
@@ -252,18 +262,31 @@ const scan = (command) => {
       }
       flushSegment()
       if (segments.length === 0) segments.push({ words: [], heredocs: [] })
-      segments[segments.length - 1].heredocs.push(body)
+      const ownerIndex = segments.length - 1
+      segments[ownerIndex].heredocs.push(body)
+      // Commands/redirects on the same line after `<<EOF` (e.g. `cat <<EOF && git push --force`)
+      // still execute in the shell; scan them instead of skipping to the next line.
+      if (headerTail.trim().length > 0) {
+        const tailScan = scan(headerTail)
+        const baseSegs = segments.length
+        for (const r of tailScan.redirects) {
+          redirects.push({ target: r.target, owner: r.owner === 0 && tailScan.segments.length === 0 ? ownerIndex : baseSegs + r.owner })
+        }
+        for (const seg of tailScan.segments) segments.push(seg)
+      }
       i = after
       continue
     }
     if (ch === '>' || (ch === '&' && command[i + 1] === '>')) {
       const owner = segments.length
       flushSegment()
-      let j = i + 1
-      if (command[j] === '>') j += 1
+      let j = ch === '&' ? i + 2 : i + 1
+      // Support `>>` (append) and `>|` (POSIX noclobber overwrite).
+      if (command[j] === '>' || command[j] === '|') j += 1
       while (command[j] === ' ' || command[j] === '\t') j += 1
       const target = readWord(j)
-      if (target.value.length > 0) redirects.push({ target: target.value, owner })
+      // Fail closed if a redirect operator has an unparsed target so readonly checks never miss it.
+      redirects.push({ target: target.value.length > 0 ? target.value : '(malformed-redirect)', owner })
       i = target.next
       continue
     }

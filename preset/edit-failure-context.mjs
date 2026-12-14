@@ -266,10 +266,25 @@ export function buildEditFailureContext(snapshot, args, code, options = {}) {
   return text.length <= MAX_HINT_CHARS ? text : undefined
 }
 
-function pathKey(agent, path) {
+function pathKey(ctx, exec, path) {
   if (typeof path !== 'string' || path.length > 4096 || path.includes('\0')) return undefined
-  const cwd = agent?.session?.header?.cwd
-  return isAbsolute(path) ? resolve(path) : typeof cwd === 'string' ? resolve(cwd, path) : path
+  if (exec?.host !== undefined) {
+    const scope = `host:${String(exec.host.id ?? 'remote')}\0`
+    const remoteCwd = typeof exec.host.cwd === 'string' && exec.host.cwd.length > 0 ? exec.host.cwd : undefined
+    if (path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')) return `${scope}${path}`
+    return `${scope}${remoteCwd ? `${remoteCwd.replace(/[\\/]+$/, '')}/${path}` : path}`
+  }
+  const agent = exec?.agent
+  const session = agent?.session
+  let cwd
+  try {
+    const wd = agent?.ctx?.get?.('workingDirectory') ?? ctx?.get?.('workingDirectory')
+    const live = session && typeof wd?.get === 'function' ? wd.get(session) : undefined
+    if (typeof live === 'string' && live.length > 0) cwd = live
+  } catch { /* fall back to session.header.cwd */ }
+  cwd ??= session?.header?.cwd
+  const normalized = isAbsolute(path) ? resolve(path) : typeof cwd === 'string' && cwd.length > 0 ? resolve(cwd, path) : path
+  return `local\0${normalized}`
 }
 
 function windowRecord(snapshot) {
@@ -315,7 +330,16 @@ export async function apply(ctx, trusted = {}) {
   const readIdentity = trusted.read && { execute: trusted.read.execute, output: trusted.read.output }
   const editIdentity = trusted.edit && { execute: trusted.edit.execute, output: trusted.edit.output }
   const applyPatchIdentity = trusted.applyPatch && { execute: trusted.applyPatch.execute, output: trusted.applyPatch.output }
-  const matches = (exec, identity) => identity !== undefined && exec.definition?.execute === identity.execute && exec.definition?.output === identity.output
+  const matches = (exec, identity) => {
+    if (identity === undefined) return false
+    // Unwrap host execution and LEAN projection wrappers (e.g. dsh-tool-exec-host
+    // copyDefinition and tool-bootstrap describeWithHint both chain `origin`).
+    let def = exec?.definition
+    for (let depth = 0; depth < 4 && def !== undefined && def !== null; depth++, def = def.origin) {
+      if (def.execute === identity.execute && def.output === identity.output) return true
+    }
+    return false
+  }
   const states = new WeakMap()
   const pending = new Map()
   const stateFor = agent => {
@@ -345,7 +369,7 @@ export async function apply(ctx, trusted = {}) {
     if (!snapshot) return
     const record = windowRecord(snapshot)
     for (const path of [exec.arguments?.file_path, snapshot.path]) {
-      const id = pathKey(exec.agent, path)
+      const id = pathKey(ctx, exec, path)
       if (id !== undefined) { state.windows.delete(id); state.windows.set(id, record) }
     }
     while (state.windows.size > 8) state.windows.delete(state.windows.keys().next().value)
@@ -378,7 +402,7 @@ export async function apply(ctx, trusted = {}) {
     if (state.attempts + state.inFlight >= MAX_ATTEMPTS) return original
     const id = `lean-edit-diagnostic-${randomUUID()}`
     const limit = Number.isSafeInteger(trusted.readLimit) && trusted.readLimit > 0 ? Math.min(READ_LINES, trusted.readLimit) : READ_LINES
-    const input = { file_path: target.file_path, offset: suggestedOffset(state.windows.get(pathKey(exec.agent, target.file_path)), target.old_string), limit }
+    const input = { file_path: target.file_path, offset: suggestedOffset(state.windows.get(pathKey(ctx, exec, target.file_path)), target.old_string), limit }
     const signal = AbortSignal.any([exec.signal, AbortSignal.timeout(1500)])
     pending.set(id, { agent: exec.agent })
     state.inFlight++
@@ -392,7 +416,9 @@ export async function apply(ctx, trusted = {}) {
             && (step === undefined || step.declares(definition)) ? definition : undefined },
         })
         const prepared = await pipeline.prepare({
-          callId: id, rootCallId: exec.rootCallId, parent: exec.token,
+          callId: id,
+          rootCallId: exec.rootCallId,
+          parent: { token: exec.token, host: exec.host },
           name: 'read', arguments: input, agent: exec.agent, signal, toolStep: exec.toolStep,
         })
         if (prepared.kind === 'dispatch' && !signal.aborted) state.attempts++

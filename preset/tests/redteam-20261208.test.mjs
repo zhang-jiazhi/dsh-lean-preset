@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { apply as applyLedger, MODIFIED_OPEN, pathsOfCall, READ_OPEN } from '../compaction-file-ledger-entry-20261209-audit.mjs'
-import { apply as applyMultiEdit, enforceWriteSandbox } from '../multi-edit-entry-20261208-ergo.mjs'
-import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261208-parallel.mjs'
-import { apply as applyNormalizer, bashRuleGuardReason, truncateToolOutput } from '../tool-call-normalizer-entry-20261209-audit.mjs'
+import { apply as applyLedger, MODIFIED_OPEN, pathsOfCall, READ_OPEN } from '../compaction-file-ledger-entry-20261214-redteam3.mjs'
+import { apply as applyMultiEdit, enforceWriteSandbox } from '../multi-edit-entry-20261214-redteam3.mjs'
+import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261214-redteam3.mjs'
+import { apply as applyNormalizer, bashRuleGuardReason, truncateToolOutput } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
 import { runtime } from './runtime-helper.mjs'
 
 test('redteam P0-1: multi_edit enforces bound env, read-only & workspace-write (incl. symlink escape), size cap, intent & observed', async t => {
@@ -50,8 +50,8 @@ test('redteam P0-1: multi_edit enforces bound env, read-only & workspace-write (
     },
     emit(event, _target, payload) { emitted.push({ event, payload }) },
   }
-  applyMultiEdit(ctx, { maxFileBytes: 100 })
-  assert.equal(registered.environment, 'bound')
+  await applyMultiEdit(ctx, { maxFileBytes: 100 })
+  assert.equal(registered.host, 'bound')
 
   // read-only denied
   await assert.rejects(
@@ -86,7 +86,8 @@ test('redteam P0-2: compaction-file-ledger survives real Cordis overlap reload (
   const region = { messages: [{ role: 'user', content: [{ type: 'text', text: 'region '.repeat(400) }] }] }
   const session = {
     header: { cwd: process.cwd() },
-    own: [{ type: 'tool/call', seq: 1, data: { callId: 'c1', name: 'multi_edit', arguments: JSON.stringify({ file_path: `${process.cwd()}/m.ts`, edits: [] }) } }],
+    own: [{ type: 'tool/call', seq: 1, data: { callId: 'c1', name: 'multi_edit', arguments: JSON.stringify({ file_path: `${process.cwd()}/m.ts`, edits: [] }) } },
+      { type: 'tool/result', seq: 2, data: { callId: 'c1', isError: false } }],
     ownEvents() { return this.own },
     isOwnSeq: () => true,
   }

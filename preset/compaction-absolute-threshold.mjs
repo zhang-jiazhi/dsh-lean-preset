@@ -283,8 +283,20 @@ export function apply(ctx, config = {}) {
   const options = { thresholdTokens, retainTokens, minWindowTokens }
   /** Resolved window + defaultMaxTokens per `${provider}/${model}`, looked up once per route. */
   const routeInfos = new Map()
+  // Share `applied` and `originals` on the compaction engine across Cordis overlap
+  // reloads (`new apply -> old dispose`) so Gen 2 inherits Gen 1's ownership and
+  // pre-mutation snapshot instead of leaking mutated `modelPolicies` entries.
+  const STATE_SYMBOL = Symbol.for('@local/dsh-agent-preset-lean/compaction-absolute-threshold.state')
+  let sharedState = engine[STATE_SYMBOL]
+  if (!sharedState) {
+    sharedState = { applied: new Map(), originals: new Map() }
+    Object.defineProperty(engine, STATE_SYMBOL, { value: sharedState, configurable: true, writable: true, enumerable: false })
+  }
   /** Last fields written per route, so an unchanged decision does not churn the config array. */
-  const applied = new Map()
+  const applied = sharedState.applied
+  // 调度槽只能替换后续入口。在途查询返回时仍需要核对当前策略的所有者。
+  const owner = Symbol(name)
+  sharedState.owner = owner
   /**
    * Per-route snapshot of the fields this plugin may write, taken BEFORE the
    * first rewrite. `existed` is false when the route had no exact policy.
@@ -295,7 +307,7 @@ export function apply(ctx, config = {}) {
    * plugin disposal. A field is restored only while its current value still
    * equals the value this plugin wrote.
    */
-  const originals = new Map()
+  const originals = sharedState.originals
 
   /**
    * The routed provider/model this compression is priced for. `compactPressure`
@@ -366,7 +378,7 @@ export function apply(ctx, config = {}) {
     const target = targetOf(agent, header)
     if (target === undefined) return undefined
     const routeInfo = await routeInfoFor(target, signal)
-    if (routeInfo === undefined) return undefined
+    if (routeInfo === undefined || signal?.aborted || sharedState.owner !== owner) return undefined
     const meta = { target, routeInfo }
     const window = routeInfo.contextWindow
     // Another pressure check or an external edit can replace the array during
@@ -404,7 +416,10 @@ export function apply(ctx, config = {}) {
           ? original.headroomTokens
           : engine.config.headroomTokens,
     }
-    const policy = policyFor(options, window, target.maxTokens, base)
+    const reservedMaxTokens = Number.isSafeInteger(target.maxTokens) && target.maxTokens >= 0
+      ? target.maxTokens
+      : routeInfo.defaultMaxTokens
+    const policy = policyFor(options, window, reservedMaxTokens, base)
     if (policy === undefined) {
       // The route's own effective trigger is already at or below the budget.
       // Nothing was written → leave it alone; otherwise undo only our fields.
@@ -423,6 +438,20 @@ export function apply(ctx, config = {}) {
       && current.thresholdRatio === last.thresholdRatio
       && current.retainTokens === last.retainTokens
     if (stillOurs && last.thresholdRatio === policy.thresholdRatio && last.retainTokens === policy.retainTokens) return meta
+    // If an external caller edited a field since our last write, refresh that
+    // field's pre-mutation snapshot before retaking ownership so a later undo
+    // restores the external edit instead of clobbering it with an older snapshot.
+    if (last !== undefined && current !== undefined) {
+      if (current.thresholdRatio !== last.thresholdRatio) {
+        original.thresholdRatio = current.thresholdRatio
+        original.existed = true
+      }
+      if (current.retainTokens !== last.retainTokens) {
+        original.retainTokens = current.retainTokens
+        original.retainRatio = current.retainRatio
+        original.existed = true
+      }
+    }
     // Merge over the CURRENT entry, not the stale snapshot: external edits to
     // summarization/retries made since the plugin wrote are preserved.
     const next = {
@@ -496,6 +525,8 @@ export function apply(ctx, config = {}) {
 
   /** Undo every field this plugin still owns (used on disposal). */
   const restorePolicies = () => {
+    if (sharedState.owner !== owner) return
+    sharedState.owner = null
     for (const key of [...applied.keys()]) undoRoute(key)
     applied.clear()
     originals.clear()
@@ -532,7 +563,7 @@ export function apply(ctx, config = {}) {
       // own threshold is still in force, so fall through to the original.
       ctx.logger?.warn?.(`${name}: could not resolve the routed context window: ${String(error?.message ?? error)}`)
     }
-    if (!requireBelowThreshold && meta !== undefined) {
+    if (!requireBelowThreshold && meta !== undefined && sharedState.owner === owner) {
       try {
         if (shouldSkipPhantomPressure(agent, header, signal, meta)) return null
       } catch (error) {

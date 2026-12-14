@@ -17,10 +17,10 @@ const definition = name => ({
 const settle = () => new Promise(resolve => setImmediate(resolve))
 let sequence = 0
 
-async function fixture(t) {
+async function fixture(t, bashDefinition) {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  for (const name of ['bash', 'tool_gateway', 'read', 'edit', 'hidden']) ctx.tools.register(definition(name))
+  for (const name of ['bash', 'tool_gateway', 'read', 'edit', 'hidden']) ctx.tools.register(name === 'bash' && bashDefinition ? bashDefinition : definition(name))
   t.after(() => ctx.fiber.dispose())
   let agentOwner
   await ctx.plugin({
@@ -73,6 +73,34 @@ async function fixture(t) {
   }
   return { ctx, composition, create, sync, visible }
 }
+
+test('native scoped bash preserves existing metadata and exposes process exit to the ledger', async t => {
+  const bash = definition('bash')
+  bash.output.presentationMeta = () => ({ cwd: '/test' })
+  bash.execute = async () => ({ kind: 'foreground', exitCode: 7, timedOut: false })
+  const f = await fixture(t, bash)
+  const { agent } = await f.create(await f.composition())
+  const batch = await agent.ctx.tools.execute({ agent, signal: new AbortController().signal, calls: [{ id: 'native-exit', name: 'bash', arguments: '{}' }] })
+  const result = batch.results[0].result
+  assert.equal(result.isError, false)
+  assert.equal(result.meta.cwd, '/test')
+  assert.deepEqual(result.meta.leanBash, { kind: 'foreground', exitCode: 7, timedOut: false })
+})
+
+test('scoped patch metadata includes only committed effects, even for a stopped move', async t => {
+  const f = await fixture(t), patch = definition('apply_patch')
+  patch.output.presentationMeta = () => ({ stopped: true, diffs: [] })
+  patch.execute = async () => ({ phase: 'commit', operations: [
+    { kind: 'add', status: 'completed', changes: [{ path: 'new.ts', after: 'private text' }] },
+    { kind: 'move', status: 'failed', path: 'old.ts', destination: 'dest.ts', changes: [{ path: 'dest.ts' }] },
+    { kind: 'update', status: 'skipped', path: 'later.ts' },
+  ] })
+  f.ctx.tools.register(patch)
+  const { agent } = await f.create(await f.composition(['bash','tool_gateway','apply_patch']), 'lean', { promoted: true })
+  f.sync(agent)
+  const batch = await agent.ctx.tools.execute({ agent, signal: new AbortController().signal, calls: [{ id: 'patch', name: 'apply_patch', arguments: '{}' }] })
+  assert.deepEqual(batch.results[0].result.meta, { stopped: true, diffs: [], leanPatch: { paths: ['new.ts','dest.ts'] } })
+})
 
 test('global tools/change leaves standard Agents outside the standing composition untouched', async t => {
   const f = await fixture(t)
@@ -149,4 +177,38 @@ test('a hot generation keeps old scopes isolated and a rebind retires old admiss
   // The header still says lean-custom, but actual composition admission ended.
   assert.deepEqual(await f.visible(moved), ['after_hot_change', 'bash', 'edit', 'hidden', 'read', 'tool_gateway'])
   assert.equal(executableTool(moved.ctx.tools, 'hidden', moved)?.name, 'hidden')
+})
+
+test('blank desktop preset switches select the new root before the first ToolStep', async t => {
+  const f = await fixture(t)
+  const lean = await f.composition()
+  const ptc = { key: {} }
+  // Only capture declarations; never launch a worker or call a model.
+  f.ctx.provide('ptcRuntime', {})
+  const ptcScope = createScope(f.ctx, ptc.key)
+  const ptcRegistry = await runtime('@deepseek-ai/dsh-tool-registry-ptc')
+  await ptcScope.ctx.plugin(ptcRegistry, ptcRegistry.Config({}))
+  const switchPreset = ({ agent, binding }, target, id) => {
+    // Host recompose first publishes tools/change, then the durable selection.
+    binding.rebind(target.key)
+    f.ctx.emit('tools/change')
+    agent.session.append('agent-preset/selected', { agentPreset: id })
+    f.ctx.emit('agent-preset/selected', agent.id, id)
+  }
+
+  const reused = await f.create(lean, 'lean')
+  const freshPtc = await f.create(ptc, 'ptc')
+  assert.deepEqual(await f.visible(reused.agent), ['bash', 'tool_gateway'])
+  assert.deepEqual(await f.visible(freshPtc.agent), ['run_code'])
+  switchPreset(reused, ptc, 'ptc')
+  assert.deepEqual(await f.visible(reused.agent), ['run_code'])
+  assert.equal(executableTool(reused.agent.ctx.tools, 'bash', reused.agent), undefined)
+
+  switchPreset(freshPtc, lean, 'lean')
+  assert.equal(freshPtc.agent.session.header.agentPreset, 'ptc', 'creation-time header is not the active scope')
+  assert.deepEqual(await f.visible(freshPtc.agent), ['bash', 'tool_gateway'])
+  switchPreset(reused, lean, 'lean')
+  assert.deepEqual(await f.visible(reused.agent), ['bash', 'tool_gateway'])
+  switchPreset(reused, ptc, 'ptc')
+  assert.deepEqual(await f.visible(reused.agent), ['run_code'])
 })

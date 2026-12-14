@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { apply as applyMultiEdit, applyAtomicEdits } from '../multi-edit-entry-20261208-ergo.mjs'
-import { apply as applyTodoAnchor } from '../todo-anchor-entry-20261209-audit.mjs'
-import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261208-parallel.mjs'
-import { apply as applyNormalizer, truncateBashOutput, truncateToolOutput } from '../tool-call-normalizer-entry-20261209-audit.mjs'
+import { apply as applyMultiEdit, applyAtomicEdits } from '../multi-edit-entry-20261214-redteam3.mjs'
+import { apply as applyTodoAnchor } from '../todo-anchor-entry-20261214-redteam3.mjs'
+import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261214-redteam3.mjs'
+import { apply as applyNormalizer, truncateBashOutput, truncateToolOutput } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
 import { loadEntryYaml } from './entry-schema.mjs'
 
 const makeSession = (id, events = []) => ({
@@ -110,6 +110,10 @@ test('exec-opt: truncateBashOutput keeps valid UTF-8 head+tail, saves full file 
   const again = truncateToolOutput(out.text, 2048, { tempDir: dir })
   assert.equal(again.truncated, false)
   assert.equal(again.text, out.text)
+  const log = `${out.text}\n${full}`
+  const recapped = truncateToolOutput(log, 2048, { tempDir: dir })
+  assert.ok(Buffer.byteLength(recapped.text) <= 2048)
+  assert.equal(await readFile(recapped.savedPath, 'utf8'), log)
 })
 
 test('exec-opt: normalizer truncates oversized bash, web_fetch, MCP and tool_gateway outputs while preserving images and background notices', async () => {
@@ -148,6 +152,15 @@ test('exec-opt: normalizer truncates oversized bash, web_fetch, MCP and tool_gat
   assert.match(mcpRes.content[0].text, /\[lean output truncated:/)
   assert.deepEqual(mcpRes.content[1], imgBlock)
 
+  // Program-owned MCP data must stay complete even when the model-facing
+  // inline budget is small.
+  const nestedMcp = await post(
+    { name: 'mcp__playwright-persist__browser_snapshot', parent: { token: Symbol() }, arguments: {} },
+    { isError: false, content: [{ type: 'text', text: huge }] },
+    async () => ({ kind: 'accept', content: [{ type: 'text', text: huge }] }),
+  )
+  assert.equal(nestedMcp.content[0].text, huge)
+
   const gwRes = await post(
     { name: 'tool_gateway', arguments: { action: 'call', name: 'mcp__rea__decompile' } },
     { isError: false, content: [{ type: 'text', text: huge }] },
@@ -173,6 +186,12 @@ test('exec-opt: normalizer truncates oversized bash, web_fetch, MCP and tool_gat
   assert.equal(errRes.isError, true)
   assert.match(errRes.content[0].text, /\[lean output truncated:/)
   assert.ok(errRes.content[0].text.endsWith('FINAL_MARKER'))
+
+  const nestedErr = await execHook(
+    { name: 'mcp__playwright-persist__browser_snapshot', parent: { token: Symbol() }, arguments: {} },
+    async () => ({ isError: true, content: [{ type: 'text', text: huge }] }),
+  )
+  assert.equal(nestedErr.content[0].text, huge)
 })
 
 test('exec-opt2: applyAtomicEdits applies separated edits in one pass and rejects missing/ambiguous/overlapping atomically', () => {
@@ -208,6 +227,11 @@ test('exec-opt2: applyAtomicEdits applies separated edits in one pass and reject
     ]),
     /overlap in the original file/,
   )
+
+  assert.equal(
+    applyAtomicEdits('X\r\nY\r\n', [{ old_string: 'X', new_string: 'A\nB' }]).content,
+    'A\r\nB\r\nY\r\n',
+  )
 })
 
 test('exec-opt2: multi_edit registers cleanly, routes through ctx.fs + sandboxPolicy, and writes atomically', async () => {
@@ -233,7 +257,7 @@ test('exec-opt2: multi_edit registers cleanly, routes through ctx.fs + sandboxPo
       return undefined
     },
   }
-  applyMultiEdit(ctx)
+  await applyMultiEdit(ctx)
   assert.equal(registered.name, 'multi_edit')
 
   // Failure writes NOTHING
@@ -264,6 +288,51 @@ test('exec-opt2: multi_edit registers cleanly, routes through ctx.fs + sandboxPo
   assert.match(res.text, /Applied 2 edit\(s\)/)
 })
 
+test('exec-opt2: multi_edit follows the bound execution host filesystem', async () => {
+  let registered
+  const trace = []
+  const local = {
+    async resolve(path, options) { return { path: `${options.cwd ?? '/local'}/${path}` } },
+    async readText(target) { trace.push(['read', 'local', target.path]); return 'before' },
+    async writeText(target, text) { trace.push(['write', 'local', target.path, text]); return {} },
+  }
+  const remote = {
+    async resolve(path, options) { return { path: `${options.cwd ?? '/remote'}/${path}` } },
+    async readText(target) { trace.push(['read', 'remote', target.path]); return 'before' },
+    async writeText(target, text) { trace.push(['write', 'remote', target.path, text]); return {} },
+  }
+  const hosts = { handle: id => id }
+  const loader = {
+    async import(id) {
+      return id === '@deepseek-ai/dsh-fs-exec-host'
+        ? { ExecHostFiles: class { files() { return remote } } }
+        : undefined
+    },
+  }
+  const ctx = {
+    tools: { register(def) { registered = def } },
+    get(service) {
+      if (service === 'fs') return local
+      if (service === 'execHosts') return hosts
+      if (service === 'loader') return loader
+      return undefined
+    },
+  }
+  await applyMultiEdit(ctx)
+  await registered.execute(
+    { file_path: 'same.txt', edits: [{ old_string: 'before', new_string: 'after' }] },
+    {
+      host: { id: 'remote-fixture', cwd: '/memory/other' },
+      agent: { ctx: { get: ctx.get }, session: { header: {} } },
+      signal: new AbortController().signal,
+    },
+  )
+  assert.deepEqual(trace, [
+    ['read', 'remote', '/memory/other/same.txt'],
+    ['write', 'remote', '/memory/other/same.txt', 'after'],
+  ])
+})
+
 test('exec-opt2: todo-anchor reminders require piggybacking todo_write with real tool calls', async () => {
   const hooks = new Map()
   const ctx = {
@@ -291,21 +360,21 @@ test('exec-opt2: live lean.patch.yml wires all exec-opt2 entries and caps cleanl
   const plugins = flatten(preset.config.plugins)
 
   const bootstrap = plugins.find(r => r.id === 'tool-bootstrap')
-  assert.equal(bootstrap.name, '@local/dsh-agent-preset-lean/tool-bootstrap-entry-20261208-parallel.mjs')
+  assert.equal(bootstrap.name, '@local/dsh-agent-preset-lean/tool-bootstrap-entry-20261214-redteam3.mjs')
   assert.equal(bootstrap.config.startPromoted, true)
   assert.equal(bootstrap.config.alwaysSuppressContextSources, true)
   assert.ok(bootstrap.config.residentTools.includes('multi_edit'))
   assert.ok(bootstrap.config.bootstrapTools.includes('multi_edit'))
   assert.ok(bootstrap.config.subagentResidentTools.includes('multi_edit'))
-  assert.match(bootstrap.config.executionDiscipline, /combine test and lint into one check/i)
-  assert.match(bootstrap.config.executionDiscipline, /never re-read lines you just edited/i)
-  assert.ok(Buffer.byteLength(bootstrap.config.executionDiscipline, 'utf8') <= 1000, 'executionDiscipline must stay compact')
+  assert.match(bootstrap.config.executionDiscipline, /combine relevant tests and lint/i)
+  assert.match(bootstrap.config.executionDiscipline, /use `run_code` for computation/i)
+  assert.ok(Buffer.byteLength(bootstrap.config.executionDiscipline, 'utf8') <= 1400, 'executionDiscipline must stay compact')
 
   const multiEdit = plugins.find(r => r.id === 'tool-multi-edit')
-  assert.equal(multiEdit.name, '@local/dsh-agent-preset-lean/multi-edit-entry-20261208-ergo.mjs')
+  assert.equal(multiEdit.name, '@local/dsh-agent-preset-lean/multi-edit-entry-20261214-redteam3.mjs')
 
   const norm = plugins.find(r => r.id === 'tool-call-normalizer')
-  assert.equal(norm.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261209-audit.mjs')
+  assert.equal(norm.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261214-redteam3.mjs')
   assert.equal(norm.config.postWriteSyntaxCheck, true)
   assert.equal(norm.config.dedupeRecentReads, true)
   assert.equal(norm.config.maxBashInlineBytes, 12288)
@@ -313,7 +382,7 @@ test('exec-opt2: live lean.patch.yml wires all exec-opt2 entries and caps cleanl
   assert.equal(norm.config.maxMcpInlineBytes, 16384)
 
   const todoAnchor = plugins.find(r => r.id === 'todo-anchor')
-  assert.equal(todoAnchor.name, '@local/dsh-agent-preset-lean/todo-anchor-entry-20261209-audit.mjs')
+  assert.equal(todoAnchor.name, '@local/dsh-agent-preset-lean/todo-anchor-entry-20261214-redteam3.mjs')
   assert.ok(todoAnchor.config.missingPlanSteps >= 10)
   assert.ok(todoAnchor.config.missingPlanMinToolCalls >= 8)
 })

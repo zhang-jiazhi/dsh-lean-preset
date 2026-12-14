@@ -82,16 +82,22 @@ function compactYamlBlock(yamlBody) {
     const urlMatch = /^(\s*)-\s*\/url:\s*(.+?)\s*$/.exec(line)
     if (urlMatch) {
       const urlIndent = urlMatch[1].length
-      const rawTarget = urlMatch[2].trim()
-      const target = rawTarget.length > 200 ? `${rawTarget.slice(0, 197)}...` : rawTarget
+      const target = urlMatch[2].trim()
       const parentIdx = findUrlParentIndex(stack, urlIndent)
       if (target.length > 0 && parentIdx >= 0 && !out[parentIdx].includes('[href=')) {
         out[parentIdx] = `${out[parentIdx].replace(/:$/, '')} [href=${target}]`
-      }
+      } else out.push(line)
       continue
     }
 
-    const cleaned = line.replace(NOISE_ATTR_RE, '')
+    // 只处理末尾真实 ref 后的属性，避免误删引号内可访问名称中的字面 `[ref=...] [cursor=...]`。
+    const ref = /\[ref=[^\]]+\](?=(?:\s*\[[^\]]+\])*\s*:?\s*$)/.exec(line)
+    const end = ref ? ref.index + ref[0].length : line.length
+    const attrs = line.slice(end)
+    const interactive = /\[(?:cursor=pointer|focusable|hovered)\]/i.test(attrs)
+    // 可交互容器依赖这些属性来区别于空包装。保留它们，避免网关二次投影时移除 ref。
+    const cleaned = interactive && /^\s*-\s+([a-z][a-z0-9_-]*)\s+\[ref=/i.test(line)
+      ? line : line.slice(0, end) + attrs.replace(NOISE_ATTR_RE, '')
     const m = /^(\s*)-\s+([a-z][a-z0-9_-]*)(.*)$/i.exec(cleaned)
     if (m) {
       const [, indent, role, restRaw] = m
@@ -101,16 +107,16 @@ function compactYamlBlock(yamlBody) {
       const withoutRef = rest.replace(/\[ref=[^\]]+\]/g, '').replace(/:$/, '').trim()
       const hasQuotedText = /["'`]/.test(withoutRef)
       const hasDecisionAttr = DECISION_ATTR_RE.test(rest)
-      if (STRUCTURAL_EMPTY_ROLES.has(roleLower) && withoutRef.length === 0 && !hasQuotedText && !hasDecisionAttr) {
+      while (stack.length > 0 && stack[stack.length - 1].indent >= rawIndent) {
+        stack.pop()
+      }
+      if (STRUCTURAL_EMPTY_ROLES.has(roleLower) && withoutRef.length === 0 && !interactive && !hasQuotedText && !hasDecisionAttr) {
         const nextLine = rawLines[i + 1] ?? ''
         const nextUrl = /^(\s*)-\s*\/url:/.exec(nextLine)
         if (!nextUrl || nextUrl[1].length <= rawIndent) {
           droppedWrappers += 1
           continue
         }
-      }
-      while (stack.length > 0 && stack[stack.length - 1].indent >= rawIndent) {
-        stack.pop()
       }
       const cappedIndent = rawIndent > 16 ? ' '.repeat(16) : indent
       const outIndex = out.length
@@ -133,7 +139,7 @@ function compactYamlBlock(yamlBody) {
  * meaningful shrinkage (>= 12%). Returns `{ text, compacted, savedChars }`.
  */
 export function compactBrowserSnapshotText(text, minBytes = 2048) {
-  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') < minBytes) {
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') < minBytes || text.includes('[lean output truncated:')) {
     return { text, compacted: false, savedChars: 0 }
   }
 

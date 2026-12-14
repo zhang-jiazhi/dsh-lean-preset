@@ -17,9 +17,8 @@
  *
  * The fix is not a better prompt (the instruction is a module-level constant
  * with no config key, and rewriting it would still leave the result
- * probabilistic). The fix is to stop asking the model: scan the session's own
- * `tool/call` events, and append the file set this session actually read and
- * modified as machine-readable text.
+ * probabilistic). 本模块关联本会话的工具调用和结果，仅记录有回执的文件效果。
+ * 若预算允许，还从确实被压缩的消息中恢复小段历史代码，不读取磁盘或改写原始前缀。
  *
  * HOW IT HOOKS IN:
  *
@@ -60,8 +59,11 @@
 
 import nodePath from 'node:path'
 import { homedir } from 'node:os'
-import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261208-parallel'
+import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261213-redteam2'
 import { installCompactionHook } from './compaction-hook-slot.mjs?release=20261208-final'
+import { callIdOf, evidenceEvent, failedResult, foldEvidence, freshEvidence, humanDirection, isCheck, parseArguments, receiptCommandStatus } from './session-evidence.mjs?release=20261214-redteam3'
+import { rememberWorkingSet, workingSetText } from './checkpoint-working-set.mjs?release=20261214-redteam3'
+export { parseArguments, pathsOfCall } from './session-evidence.mjs?release=20261214-redteam3'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'lean-compaction-file-ledger'
@@ -122,82 +124,6 @@ const MAX_COMMAND_LINE_CHARS = 100
 const MAX_TODO_LINE_CHARS = 100
 
 /**
- * Tool names whose `file_path` argument names a file the model read.
- * `read_image` shares the `file_path` shape and accounts for 835 real calls on
- * this install, so omitting it would leave every image the model looked at out
- * of the ledger — exactly the kind of "did I already see this?" question the
- * ledger exists to answer.
- */
-const READ_TOOLS = new Set(['read', 'read_image'])
-
-/** Tool names whose `file_path` argument names a file the model changed. */
-const WRITE_TOOLS = new Set(['write', 'edit', 'multi_edit'])
-
-/** `apply_patch` carries its targets inside the patch body, not in an argument. */
-const PATCH_TOOL = 'apply_patch'
-
-/**
- * Patch header lines that name a target file. `Move to:` is included because a
- * move both creates and removes a path, and either side is worth remembering.
- */
-const PATCH_PATH_PATTERN = /^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$/gm
-const PATCH_MOVE_PATTERN = /^\*\*\* Move to: (.+?)\s*$/gm
-
-/**
- * Parse a tool-call `arguments` value, which the session log stores as the raw
- * JSON string the model emitted. Malformed arguments are not this plugin's
- * problem: a call that cannot be parsed simply contributes no path.
- *
- * @param raw - raw `arguments` field from a durable `tool/call` event.
- * @returns the parsed object, or `undefined` when it is not a JSON object.
- */
-export function parseArguments(raw) {
-  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) return raw
-  if (typeof raw !== 'string') return undefined
-  try {
-    const parsed = JSON.parse(raw)
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * Collect the target paths named by one durable `tool/call` event.
- *
- * @param toolName - the called tool's name.
- * @param argumentsValue - raw or parsed `arguments` field.
- * @returns `{ read, modified }` path lists; both empty for unrelated tools.
- */
-export function pathsOfCall(toolName, argumentsValue) {
-  const parsed = parseArguments(argumentsValue)
-  if (parsed === undefined) return { read: [], modified: [] }
-  if (READ_TOOLS.has(toolName)) {
-    const path = parsed.file_path
-    return { read: typeof path === 'string' && path.length > 0 ? [path] : [], modified: [] }
-  }
-  if (WRITE_TOOLS.has(toolName)) {
-    const path = parsed.file_path
-    return { read: [], modified: typeof path === 'string' && path.length > 0 ? [path] : [] }
-  }
-  if (toolName === PATCH_TOOL) {
-    const body = parsed.input
-    if (typeof body !== 'string') return { read: [], modified: [] }
-    const modified = []
-    for (const pattern of [PATCH_PATH_PATTERN, PATCH_MOVE_PATTERN]) {
-      // `matchAll` needs its own regex state per call; the shared literals are
-      // global, so reset `lastIndex` before reuse.
-      pattern.lastIndex = 0
-      for (const match of body.matchAll(pattern)) {
-        if (typeof match[1] === 'string' && match[1].length > 0) modified.push(match[1])
-      }
-    }
-    return { read: [], modified }
-  }
-  return { read: [], modified: [] }
-}
-
-/**
  * Normalise a path for display. Absolute paths under the session cwd become
  * relative because the model already knows the cwd from its environment
  * context, and the shorter form keeps the ledger affordable. Paths outside the
@@ -222,10 +148,24 @@ export function pathsOfCall(toolName, argumentsValue) {
  * @param cwd - session working directory, when known.
  * @returns the display form; empty string for an unusable input.
  */
-export function displayPath(path, cwd) {
+export function displayPath(path, cwd, activeHost = null) {
   if (typeof path !== 'string') return ''
   const trimmed = path.trim()
   if (trimmed.length === 0) return ''
+  const hostMatch = /^\[host:([^\]]+)\] ([\s\S]+)$/.exec(trimmed)
+  if (hostMatch) {
+    const [, pathHost, raw] = hostMatch
+    if (pathHost !== activeHost || typeof cwd !== 'string' || cwd.length === 0) return trimmed
+    const style = pathStyle(raw.length > 0 ? raw : cwd)
+    const absolutePath = style.resolve(raw)
+    const absoluteCwd = style.resolve(cwd.trim())
+    const relative = style.relative(absoluteCwd, absolutePath)
+    if (relative.length === 0) return `[host:${pathHost}] ${basenameOf(style, absolutePath)}`
+    if (style.isAbsolute(relative) || relative === '..' || relative.startsWith(`..${style.sep}`)) return trimmed
+    const rel = style === win32Style ? relative.replaceAll('\\', '/') : relative
+    return `[host:${pathHost}] ${rel}`
+  }
+  if (activeHost !== null) return trimmed
   const style = pathStyle(trimmed.length > 0 ? trimmed : cwd)
   const aliased = expandHome(trimmed)
   if (typeof cwd !== 'string' || cwd.length === 0) return aliased
@@ -340,15 +280,28 @@ export function renderBlock(open, close, paths, maxFiles, maxChars) {
  *   rendered blocks, the explanatory line included.
  * @returns the ledger text; empty string when both sets are empty.
  */
+/** Collapse whitespace, strip closing ledger tags, and cap length. */
+function clipLine(text, max) {
+  if (!Number.isSafeInteger(max) || max <= 0) return ''
+  const single = String(text ?? '')
+    .replace(/<\/?(?:user-requirements|read-files|modified-files|open-todos|recent-commands)>/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (single.length <= max) return single
+  return max <= 3 ? single.slice(0, max) : `${single.slice(0, max - 3)}...`
+}
+
 export function ledgerText(ledger, options) {
   const maxFiles = options.maxFiles
-  const intro = 'Deterministic state ledger for this session (recorded from user prompts and tool calls, not written by the summarizer). Paths are relative to the session cwd when they were under it:'
+  const intro = 'Session evidence from user instructions and tool receipts. Paths under the current workspace are relative:'
   const budget = Math.max(0, options.maxChars - intro.length - 2)
   if (budget === 0) return ''
-  const userRequirements = Array.isArray(ledger.userRequirements) ? ledger.userRequirements : []
-  const modified = recentPaths(ledger.modified ?? [])
+  const human = Array.isArray(ledger.userRequirements) ? ledger.userRequirements : []
+  const userRequirements = ledger.evidence?.goal ? [`Active goal: ${ledger.evidence.goal.replace(/[<>\r\n]/g, ' ')}`, ...human] : human
+  const activeHost = ledger.evidence?.host ?? null
+  const modified = recentPaths(ledger.modified ?? []).map(p => displayPath(p, ledger.evidence?.cwd, activeHost))
   const modifiedOnly = new Set(modified)
-  const read = recentPaths(ledger.read ?? []).filter(path => !modifiedOnly.has(path))
+  const read = recentPaths(ledger.read ?? []).map(p => displayPath(p, ledger.evidence?.cwd, activeHost)).filter(path => !modifiedOnly.has(path))
   const openTodos = Array.isArray(ledger.openTodos) ? ledger.openTodos : []
   const recentCommands = Array.isArray(ledger.recentCommands) ? ledger.recentCommands : []
 
@@ -364,14 +317,33 @@ export function ledgerText(ledger, options) {
     const payloadBudget = Math.max(0, reqBudget - head.length - tail.length)
     const keptReqs = []
     let reqUsed = 0
-    for (const line of userRequirements) {
-      const cost = line.length + 1
+    // 给最新人工转向优先留位置，避免较旧消息挤掉最新限制；输出仍按原顺序。
+    const latestIndex = userRequirements.length - 1
+    const priority = [...new Set([latestIndex, 0, ...userRequirements.map((_, i) => i)])]
+    const keptLines = new Map()
+    let latestIncluded = false
+    for (const index of priority) {
+      let line = userRequirements[index]
+      let cost = line.length + 1
+      if (reqUsed + cost > payloadBudget) {
+        if (index === latestIndex && payloadBudget >= 24) {
+          // Always preserve a clipped version of the newest user direction rather than
+          // dropping it and leaving an older negated Original instruction standing alone.
+          line = clipLine(line, payloadBudget - 1)
+          cost = line.length + 1
+        } else {
+          continue
+        }
+      }
+      if (index !== latestIndex && !latestIncluded) continue
       if (reqUsed + cost > payloadBudget) continue
-      keptReqs.push(line)
+      keptLines.set(index, line)
+      if (index === latestIndex) latestIncluded = true
       reqUsed += cost
     }
-    if (keptReqs.length > 0) {
-      const reqBlock = `${head}${keptReqs.join('\n')}${tail}`
+    if (keptLines.size > 0) {
+      const ordered = [...keptLines.keys()].sort((a, b) => a - b).map(i => keptLines.get(i))
+      const reqBlock = `${head}${ordered.join('\n')}${tail}`
       parts.push(reqBlock)
       used += reqBlock.length + 2
     }
@@ -404,7 +376,12 @@ export function ledgerText(ledger, options) {
   // 4) Recent non-readonly commands with outcome.
   if (recentCommands.length > 0) {
     const cmdBudget = Math.max(0, budget - used)
-    const cmdLines = recentCommands.map(entry => `[${entry.status}] ${entry.cmd}`)
+    const cmdLines = recentCommands.map(entry => {
+      const host = entry.host || activeHost ? `[host:${entry.host ?? 'local'}] ` : ''
+      const cwd = entry.cwd && entry.cwd !== ledger.evidence?.cwd ? `[cwd:${clipLine(entry.cwd, 160)}] ` : ''
+      const stale = entry.check && entry.status === 'ok' && entry.revision < ledger.evidence?.revision
+      return `${host}${cwd}[${entry.status}] ${entry.cmd}${stale ? ' (predates later file edits)' : ''}`
+    })
     const cmdBlock = renderBlock(RECENT_COMMANDS_OPEN, RECENT_COMMANDS_CLOSE, cmdLines, MAX_COMMANDS, cmdBudget)
     if (cmdBlock.length > 0) {
       parts.push(cmdBlock)
@@ -597,18 +574,18 @@ export function apply(ctx, config = {}) {
   if (engine === undefined) throw new Error(`${name}: compaction service is not available`)
   const ledgerBySession = new WeakMap()
 
-  /** Per-session path sets with reference counts so failed calls can be cleanly rolled back. */
+  // 仅收录已结算的路径；未决调用和恢复候选不保存大段工具输出。
   const ledgerFor = session => {
     let ledger = ledgerBySession.get(session)
     if (ledger === undefined) {
       ledger = {
         read: new Set(),
         modified: new Set(),
-        readCount: new Map(),
-        modifiedCount: new Map(),
-        calls: new Map(),
+        evidence: freshEvidence(),
+        hot: new Map(),
         userRequirements: [],
         openTodos: [],
+        pendingTodos: new Map(),
         recentCommands: [],
         commandByCallId: new Map(),
       }
@@ -617,58 +594,10 @@ export function apply(ctx, config = {}) {
     return ledger
   }
 
-  const addPath = (set, counts, path) => {
-    const next = (counts.get(path) ?? 0) + 1
-    counts.set(path, next)
+  const addPath = (set, path) => {
     set.delete(path)
     set.add(path)
-  }
-
-  const removePath = (set, counts, path) => {
-    const prev = counts.get(path) ?? 0
-    if (prev <= 1) {
-      counts.delete(path)
-      set.delete(path)
-    } else {
-      counts.set(path, prev - 1)
-    }
-  }
-
-  const isFailedResult = (data) => (
-    data?.isError === true
-    || data?.error !== undefined
-    || data?.message?.isError === true
-    || data?.meta?.isError === true
-  )
-
-  const resultCallId = (data) => (
-    data?.callId
-    ?? data?.toolCallId
-    ?? data?.message?.toolCallId
-    ?? data?.message?.source?.callId
-  )
-
-  const clipLine = (text, max) => {
-    // Strip closing ledger tags to prevent user-pasted logs from breaking XML framing.
-    const single = String(text ?? '')
-      .replace(/<\/?(?:user-requirements|read-files|modified-files|open-todos|recent-commands)>/gi, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-    return single.length <= max ? single : `${single.slice(0, max - 3)}...`
-  }
-
-  const extractHumanPrompt = (data) => {
-    const src = data?.source?.kind
-    if (typeof src === 'string' && src !== 'user') return ''
-    const blocks = data?.content ?? data?.message?.content
-    if (!Array.isArray(blocks)) return ''
-    const text = blocks
-      .filter(b => b?.type === 'text' && typeof b.text === 'string')
-      .map(b => b.text)
-      .join('\n')
-      .trim()
-    if (text.length === 0 || text.startsWith('<system-reminder>')) return ''
-    return text
+    if (set.size > maxFiles * 2) set.delete(set.keys().next().value)
   }
 
   const recordUserRequirement = (ledger, text) => {
@@ -703,9 +632,26 @@ export function apply(ctx, config = {}) {
 
   /** Fold one durable `user/message`, `tool/call`, `tool/result`, or `todo/write` into the session's state ledger. */
   const observe = (session, event) => {
+    const ledger = ledgerFor(session)
+    event = evidenceEvent(ledger.evidence, event)
+    if (!event) return
+    const effect = foldEvidence(ledger.evidence, event, session?.header?.cwd)
+    if (event.type === 'workspace-root/change') ledger.hot.clear()
+    if (event.type === 'turn/end') {
+      for (const entry of ledger.commandByCallId.values()) entry.status = 'unknown'
+      ledger.pendingTodos.clear(); ledger.commandByCallId.clear()
+    }
+    if (effect) {
+      for (const p of effect.read) {
+        if (ledger.modified.has(p)) addPath(ledger.modified, p)
+        else addPath(ledger.read, p)
+      }
+      for (const p of effect.changes) { ledger.read.delete(p); addPath(ledger.modified, p) }
+      rememberWorkingSet(ledger.hot, effect, ledger.evidence)
+    }
     if (event?.type === 'user/message') {
-      const prompt = extractHumanPrompt(event.data)
-      if (prompt.length > 0) recordUserRequirement(ledgerFor(session), prompt)
+      const prompt = humanDirection(event.data)
+      if (prompt) recordUserRequirement(ledger, prompt)
       return
     }
     if (event?.type === 'todo/write') {
@@ -714,28 +660,33 @@ export function apply(ctx, config = {}) {
     }
     if (event?.type === 'tool/result') {
       const data = event.data ?? {}
-      const callId = resultCallId(data)
+      const callId = callIdOf(data)
       if (typeof callId !== 'string' || callId.length === 0) return
-      const ledger = ledgerBySession.get(session)
-      if (!ledger) return
-      const failed = isFailedResult(data)
+      const failed = failedResult(data)
       const cmdEntry = ledger.commandByCallId.get(callId)
       if (cmdEntry) {
-        cmdEntry.status = failed ? 'error' : 'ok'
+        cmdEntry.status = receiptCommandStatus(data)
+        ledger.commandByCallId.delete(callId)
       }
-      if (!failed) return
-      const record = ledger.calls.get(callId)
-      if (!record || record.rolledBack) return
-      record.rolledBack = true
-      for (const path of record.read) removePath(ledger.read, ledger.readCount, path)
-      for (const path of record.modified) removePath(ledger.modified, ledger.modifiedCount, path)
+      const pendingTodo = ledger.pendingTodos.get(callId)
+      if (pendingTodo !== undefined) {
+        ledger.pendingTodos.delete(callId)
+        if (!failed) updateTodos(ledger, pendingTodo)
+      }
       return
     }
     if (event?.type !== 'tool/call') return
     const data = event.data ?? {}
     if (data.name === 'todo_write') {
       const parsed = parseArguments(data.arguments)
-      if (Array.isArray(parsed?.todos)) updateTodos(ledgerFor(session), parsed.todos)
+      if (Array.isArray(parsed?.todos)) {
+        const callId = typeof data.callId === 'string' && data.callId.length > 0 ? data.callId : undefined
+        if (callId !== undefined) {
+          // Defer commit until matching tool/result succeeds (or authoritative todo/write event arrives),
+          // so rejected/failed todo_write calls never overwrite committed todos.
+          ledgerFor(session).pendingTodos.set(callId, parsed.todos)
+        }
+      }
       return
     }
     if (data.name === 'bash') {
@@ -744,7 +695,11 @@ export function apply(ctx, config = {}) {
       if (rawCmd.length > 0 && !isReadOnlyBashCommand(rawCmd)) {
         const ledger = ledgerFor(session)
         const firstLine = rawCmd.split(/\r?\n/, 1)[0]
-        const entry = { cmd: clipLine(firstLine, MAX_COMMAND_LINE_CHARS), status: 'ran' }
+        const entry = {
+          cmd: clipLine(firstLine, MAX_COMMAND_LINE_CHARS), status: 'pending', check: isCheck(rawCmd), revision: ledger.evidence.revision,
+          host: ledger.evidence.host,
+          cwd: typeof parsed.workdir === 'string' && parsed.workdir ? parsed.workdir : ledger.evidence.cwd,
+        }
         ledger.recentCommands.push(entry)
         if (ledger.recentCommands.length > MAX_COMMANDS * 2) {
           ledger.recentCommands.splice(0, ledger.recentCommands.length - MAX_COMMANDS * 2)
@@ -753,29 +708,6 @@ export function apply(ctx, config = {}) {
         if (callId !== undefined) ledger.commandByCallId.set(callId, entry)
       }
       return
-    }
-    const { read, modified } = pathsOfCall(data.name, data.arguments)
-    if (read.length === 0 && modified.length === 0) return
-    const cwd = session?.header?.cwd
-    const ledger = ledgerFor(session)
-    const addedRead = []
-    const addedModified = []
-    // Delete before add so a re-touch moves the path to the newest position.
-    for (const path of read) {
-      const display = displayPath(path, cwd)
-      if (display.length === 0) continue
-      addPath(ledger.read, ledger.readCount, display)
-      addedRead.push(display)
-    }
-    for (const path of modified) {
-      const display = displayPath(path, cwd)
-      if (display.length === 0) continue
-      addPath(ledger.modified, ledger.modifiedCount, display)
-      addedModified.push(display)
-    }
-    const callId = typeof data.callId === 'string' && data.callId.length > 0 ? data.callId : undefined
-    if (callId !== undefined && (addedRead.length > 0 || addedModified.length > 0)) {
-      ledger.calls.set(callId, { read: addedRead, modified: addedModified, rolledBack: false })
     }
   }
 
@@ -806,6 +738,8 @@ export function apply(ctx, config = {}) {
         const session = agent?.session
         if (session === undefined || session === null) return result
         if (!Array.isArray(result?.summary)) return result
+        const allowed = ledgerAllowance(regionTokens(input), summaryTokens(result.summary), options)
+        if (allowed <= 0) return result
         // A restored session may reach its first compaction before this plugin
         // has seen a single `session/event`, so the sets would still be empty.
         // Build them from the durable log on demand rather than trusting that the
@@ -814,11 +748,14 @@ export function apply(ctx, config = {}) {
         // Spend only what this compaction can afford: the engine rejects a
         // checkpoint that is not smaller than the region it replaces, and 9.3% of
         // the measured compactions leave under 300 tokens of headroom.
-        const text = ledgerText(ledgerFor(session), {
+        const ledger = ledgerFor(session)
+        const facts = ledgerText(ledger, {
           maxFiles,
-          maxChars: ledgerAllowance(regionTokens(input), summaryTokens(result.summary), options),
+          maxChars: allowed,
           sessionId: typeof session.id === 'string' ? session.id : session.header?.id,
         })
+        const clips = workingSetText(ledger, input?.messages, result.summary, allowed - facts.length - 2)
+        const text = [facts, clips].filter(Boolean).join('\n\n')
         if (text.length === 0) return result
         // `summary` is what the checkpoint commits; `rawOutput` stays the model's
         // own output so the recorded call remains faithful.

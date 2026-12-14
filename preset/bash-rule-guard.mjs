@@ -1,5 +1,5 @@
-import { ownSessionEvents } from './compaction-epoch.mjs?release=20260924-failed-compaction'
-import { scanShell } from './write-guard.mjs?release=20261130-opt11-fix1'
+import { ownSessionEvents } from './compaction-epoch.mjs?release=20261214-redteam3'
+import { scanShell } from './write-guard.mjs?release=20261213-redteam2'
 
 const executable = word => word?.split('/').at(-1)
 const assignment = word => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word ?? '')
@@ -275,7 +275,7 @@ function protectedForceTargets(args) {
   })
 }
 
-function latestHumanText(session) {
+export function latestHumanText(session) {
   try {
     const events = ownSessionEvents(session)
     for (let i = events.length - 1; i >= 0; i--) {
@@ -345,7 +345,9 @@ const isWorkingTreeDiscard = (sub, args) => {
   if (args.some(arg => arg === '-h' || arg === '--help')) return false
   if (sub === 'checkout') {
     const sep = args.indexOf('--')
-    return sep >= 0 && sep < args.length - 1
+    if (sep >= 0 && sep < args.length - 1) return true
+    const beforeSep = sep >= 0 ? args.slice(0, sep) : args
+    return beforeSep.some(arg => arg === '-f' || arg === '--force' || (/^-[^-]+$/.test(arg) && arg.includes('f')))
   }
   if (sub === 'restore') {
     let staged = false, worktree = false
@@ -378,7 +380,7 @@ export function bashRuleGuardReason(command, session, config = {}) {
     if (sub === 'commit') {
       const cleaned = humanText.replace(new RegExp(NON_GIT_SUBMIT.source, 'gi'), '')
       const clauses = cleaned.split(/[，,。；;！？!?\n]+/).filter(Boolean)
-      const hasConsent = CONSENT.commit.test(cleaned)
+      const hasConsent = CONSENT.commit.test(cleaned) || /^提交这些(?:修改|更改)[。！!]?$/u.test(humanText.trim())
       const hasHardNegation = clauses.some(clause => NEGATION.commit.test(clause) && !(hasConsent && PARTIAL_COMMIT_EXCLUSION.test(clause)))
       return hasConsent && !hasHardNegation
     }

@@ -93,7 +93,7 @@ export function sessionEvents(session) {
  * rather than a truthiness check: a future `error: null` still means success.
  */
 export function isFailedCompaction(event) {
-  return event?.type === 'compaction/end' && event.data?.error !== undefined
+  return event?.type === 'compaction/end' && event.data?.error !== undefined && event.data?.error !== null
 }
 
 /** Own durable events only; the Session owns the fork boundary. Same deprecated-read caveat as above. */

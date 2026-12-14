@@ -8,7 +8,7 @@
  * cleanly as `assistant/attempt` (never polluting `assistant/message` or
  * breaking KV prefix), and performs bounded self-recovery via `agent/request-error`.
  */
-import { randomUUID } from 'node:crypto'
+import { hash, randomUUID } from 'node:crypto'
 
 export const name = 'lean-reply-loop-guard'
 export const inject = ['llm']
@@ -23,7 +23,7 @@ export const LOOP_WINDOW = 256
 export const LOOP_DISTINCT = 16
 /** Maximum characters in a single unbroken unit before run-on check fires. */
 const UNIT_MOST = 4096
-/** Maximum normalized unit prefix kept as map key. */
+/** 超长行只存摘要，避免同前缀的不同内容被误判为复读。 */
 const UNIT_KEPT = 256
 /** Consecutive unbroken UNIT_MOST runs over the same few words that trip a run-on loop. */
 const RUN_ON_UNITS = 3
@@ -64,7 +64,7 @@ function unitKey(raw) {
   const s = raw.trim().replace(UNIT_TAIL, '')
   if (!hasWordOrEmoji(s)) return undefined
   const lower = s.toLowerCase()
-  return lower.length > UNIT_KEPT ? lower.slice(0, UNIT_KEPT) : lower
+  return lower.length > UNIT_KEPT ? `#${hash('sha256', lower)}` : lower
 }
 
 /**
@@ -187,12 +187,15 @@ class UnitRun {
 
 /** Human- and model-readable compact summary of a tripped loop (never echoes runaway payload). */
 export function llmReplyLoopMessage(trip) {
-  const what = trip.reasoning ? 'reasoning' : 'text'
+  // 错误会写入历史并作为恢复提示重发，推理通道只给出计数。
+  if (trip.reasoning) return trip.runOn
+    ? `Reply stopped: model reasoning stuck in a run-on repetition loop over the last ${trip.window} chars.`
+    : `Reply stopped: model reasoning stuck in a repetition loop over the last ${trip.window} units among ${trip.units.length} distinct phrases.`
   const quoted = trip.units.slice(0, 6).map(unit => JSON.stringify(unit))
   if (trip.units.length > 6) quoted.push('…')
   return trip.runOn
-    ? `Reply stopped: model ${what} stuck in a run-on repetition loop over the last ${trip.window} chars (${quoted.join(' ')}).`
-    : `Reply stopped: model ${what} stuck in a repetition loop over the last ${trip.window} units among ${trip.units.length} distinct phrases (${quoted.join(' ')}).`
+    ? `Reply stopped: model text stuck in a run-on repetition loop over the last ${trip.window} chars (${quoted.join(' ')}).`
+    : `Reply stopped: model text stuck in a repetition loop over the last ${trip.window} units among ${trip.units.length} distinct phrases (${quoted.join(' ')}).`
 }
 
 /** Streaming loop detector for one DSH LLM attempt (accepts dsh-llm chunk shapes). */
@@ -228,13 +231,18 @@ export class LLMReplyLoopGuard {
 export async function* guardLlmStream(source, options = {}) {
   const guard = new LLMReplyLoopGuard(options)
   const iterator = source[Symbol.asyncIterator]()
+  let finished = false
   try {
     while (true) {
       const next = await iterator.next()
-      if (next.done) return
+      if (next.done) {
+        finished = true
+        return
+      }
       const chunk = next.value
       const trip = guard.feed(chunk)
       if (trip !== undefined) {
+        finished = true
         try { await iterator.return?.() } catch { /* best-effort stream close */ }
         yield {
           type: 'finish',
@@ -252,7 +260,7 @@ export async function* guardLlmStream(source, options = {}) {
     }
   } finally {
     // Ensure upstream stream closes cleanly on consumer break/abort.
-    try { await iterator.return?.() } catch { /* ignore */ }
+    if (!finished) try { await iterator.return?.() } catch { /* ignore */ }
   }
 }
 
@@ -301,9 +309,9 @@ export function apply(ctx, rawConfig = {}) {
       Object.defineProperty(llm, SLOT_SYMBOL, { value: slot, configurable: true, writable: true, enumerable: false })
       const isAdmitted = (sig) => slot.opts !== null && (!slot.opts.scopeToAgentRequests || (sig && typeof sig === 'object' && slot.admittedSignals.has(sig)))
       if (origPrepareCall) {
-        llm.prepareCall = async function guardedPrepareCall(config, signal) {
+        llm.prepareCall = async function guardedPrepareCall(config, signal, ...rest) {
           const admitted = isAdmitted(signal)
-          const prepared = await origPrepareCall.call(this, config, signal)
+          const prepared = await origPrepareCall.call(this, config, signal, ...rest)
           if (!admitted || !prepared || typeof prepared.stream !== 'function' || slot.opts === null) return prepared
           const rawStream = prepared.stream
           return {

@@ -128,6 +128,13 @@ test('Bash Git policy handles literal option values, equivalent flags, and per-a
   const check = (command, text = '') => bashRuleGuardReason(command, { ownEvents: () => [{
     type: 'user/message', data: { source: { kind: 'user' }, content: text },
   }] }, { guardUnrequestedGitWrite: true })
+  for (const text of ['提交这些修改', '提交这些更改。']) {
+    assert.equal(check('git commit -m fix', text), undefined)
+    assert.ok(check('git push', text))
+  }
+  for (const text of ['不要提交这些修改', '提交这些修改会怎样？', '提交这些修改？', '提交这些修改前先测试']) {
+    assert.match(check('git commit -m fix', text), /Git commits are disabled/)
+  }
   for (const text of ['请提交吧', '改好了，提交吧', '可以提交了', '提交这些改动', '帮我 commit', 'Please commit.', 'go ahead and commit', '提交但不要推送', '不要 push，只 commit 就好', '特别重要，请提交', 'no problem, please git commit', '请提交并推送']) {
     assert.equal(check('git commit -uno -m fix', text), undefined, text)
   }

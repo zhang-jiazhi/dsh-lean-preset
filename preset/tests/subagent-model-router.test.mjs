@@ -930,7 +930,7 @@ test('real SDK (scoped preset generation): failover works when router runs insid
   for (const a of [parentAdapter, prio1, prio2]) ctx.llm.registerAdapter([a.providerId], a)
 
   const { default: AgentLoop } = await runtime('@deepseek-ai/dsh-agent-loop')
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   const handle = await ctx.agents.create({
     sessionId: 'scoped-parent',
     agentOptions: { provider: 'parent-limited', model: 'gpt-6.1-sol' },
@@ -2037,7 +2037,7 @@ test('adversarial E2E: tool_gateway -> subagent_fork under dsh-scope with host 4
   for (const a of [parentAdapter, p1, p2]) ctx.llm.registerAdapter([a.providerId], a)
 
   const { default: AgentLoop } = await runtime('@deepseek-ai/dsh-agent-loop')
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   const handle = await ctx.agents.create({
     sessionId: 'scoped-gw-fork-parent',
     agentOptions: { provider: 'parent-p', model: 'pm' },
@@ -2165,6 +2165,48 @@ test('opt7: live subagentRoutingPolicy service immediately reorders #1/#2 and pe
   assert.equal(p1.calls.length, 1)
   assert.equal(p2.calls.length, 1)
   assert.equal(p2.calls[0].reasoningEffort, 'max')
+})
+
+test('readonly reasoning cap survives runtime failover', async t => {
+  const parentAdapter = new ScriptedAdapter('parent-p', ['pm'], (_opts, n) => n === 1
+    ? {
+        kind: 'tool-call',
+        toolName: 'subagent',
+        args: { description: 'read-only inventory', prompt: 'Read-only inventory of the fixture.' },
+      }
+    : { kind: 'text', text: 'parent done' })
+  const first = new ScriptedAdapter('p1', ['m1'], () => ({
+    kind: 'error',
+    failure: { code: 'PI_AI_ERROR', message: 'gateway_concurrency_limit: busy' },
+  }), undefined, { m1: ['low', 'medium', 'high'] })
+  const second = new ScriptedAdapter('p2', ['m2'], () => ({
+    kind: 'text',
+    text: 'fallback done',
+  }), undefined, { m2: ['low', 'medium', 'high'] })
+
+  const { ctx, loop } = await createSubagentHarness(t, {
+    settings: {
+      enabled: true,
+      allowedModels: [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }],
+    },
+    includeRetry: false,
+    routerConfig: {
+      priorityOrder: ['p1/m1@high', 'p2/m2@high'],
+      overrideDefaultPriority: true,
+      defaultReasoningEffort: 'high',
+      readonlyReasoningEffort: 'medium',
+    },
+    adapters: [parentAdapter, first, second],
+  })
+
+  const parent = await loop.create('parent-readonly-cap', { provider: 'parent-p', model: 'pm' })
+  parent.followup(userPrompt('readonly-cap', 'Run the read-only inventory.'))
+  await waitForSubagentsAndParent(ctx, parent)
+
+  assert.equal(first.calls.length, 1)
+  assert.equal(second.calls.length, 1)
+  assert.equal(first.calls[0].reasoningEffort, 'medium')
+  assert.equal(second.calls[0].reasoningEffort, 'medium')
 })
 
 test('20261203-stream-failover: classifies PI_AI_ERROR stream interruption and provider finish_reason error as transient failover without misclassifying content_filter', () => {

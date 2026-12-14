@@ -66,6 +66,7 @@ interface ToolResultLike {
     error?: {
         message?: string;
     };
+    meta?: unknown;
     content?: unknown[];
     value?: unknown;
 }
@@ -74,6 +75,7 @@ interface BatchResult {
     additionalContexts?: unknown[];
     concluded?: boolean;
     results?: Array<{
+        callId?: string;
         result?: ToolResultLike;
     }>;
 }
@@ -84,9 +86,16 @@ export interface ToolsService {
     register(definition: unknown): void;
     execute(request: unknown): Promise<BatchResult>;
 }
-/** 一次 PTC 运行的结果。 */
+/** 0.2.3-alpha.4+ `result.output` 块（`inspect(...)` / `console.log(...)`）。 */
+interface RunOutputBlock {
+    type?: string;
+    text?: string;
+}
+/** 一次 PTC 运行的结果（兼容 alpha.4 `output[]` 与旧版 `logs[]`）。 */
 interface RunResultLike {
     logs?: string[];
+    output?: RunOutputBlock[];
+    outputTruncated?: boolean;
     value?: unknown;
     error?: {
         kind?: string;
@@ -104,8 +113,22 @@ export type BatchContext = Context & {
     tools: ToolsService;
     ptcRuntime?: PtcRuntime;
 };
-/** 宿主运行时使用的程序格式。 */
-export type ProgramFormat = 'function-body' | 'repl';
+/**
+ * 宿主工具执行层通过抛错判定 `isError: true`（如 `dsh-tool-registry-ptc` 的
+ * `CodeRunFailedError`）。batch 运行失败/超时/中断必须抛出结构化错误，防止
+ * `dsh-tools` 与 `tool_gateway` 将失败结果误标为成功。
+ */
+export declare class BatchRunError extends Error {
+    code: string;
+    kind: string;
+    constructor(message: string, kind?: string);
+}
+/** 宿主运行时使用的程序格式（0.2.3-alpha.4 默认 `scoped-repl`）。 */
+export type ProgramFormat = 'function-body' | 'repl' | 'scoped-repl';
+/** 判断是否为 REPL 语法格式（`repl` 与 `scoped-repl` 均禁用顶层 return 且绑定只读）。 */
+export declare function isReplFormat(format: unknown): boolean;
+/** 解析宿主 `ptcRuntime.programFormat` 为规范枚举值。 */
+export declare function resolveProgramFormat(raw: unknown): ProgramFormat;
 /**
  * Program text as the runtime should see it.
  * @param code - model-supplied `code`.

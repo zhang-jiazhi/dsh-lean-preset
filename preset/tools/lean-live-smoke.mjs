@@ -82,11 +82,30 @@ function summarize(row) {
   const all = row.agent ? events(row.agent) : []
   const calls = all.filter(e => e.type === 'tool/call')
   const results = all.filter(e => e.type === 'tool/result')
-  const answer = all.filter(e => e.type === 'assistant/message').map(text).filter(Boolean).at(-1) ?? ''
   const automatic = all.filter(e => e.type === 'compaction/end' && !isFailedCompaction(e) && Number.isSafeInteger(e.data.turn) && e.data.sourceCommandId === undefined)
+  const summaries = all.filter(e => e.type === 'compaction/summary')
+  const checkSeq = row.name === 'pressure'
+    ? (all.findLast(e => e.type === 'user/message' && text(e).includes('MEM_ 开头的唯一标记'))?.seq ?? Infinity)
+    : -1
+  const answer = all
+    .filter(e => e.type === 'assistant/message' && (row.name !== 'pressure' || e.seq > checkSeq))
+    .map(text)
+    .filter(Boolean)
+    .at(-1) ?? ''
+  const historySeq = row.name === 'pressure'
+    ? (all.find(e => e.type === 'user/message' && text(e).includes(row.marker))?.seq ?? Infinity)
+    : -1
+  const historyShadowed = summaries.some(e => {
+    const start = e.data?.startSeq ?? e.data?.replacedStartSeq ?? e.data?.range?.start
+    const end = e.data?.endSeq ?? e.data?.replacedEndSeq ?? e.data?.range?.end
+    if (Number.isSafeInteger(start) && Number.isSafeInteger(end)) return start <= historySeq && historySeq <= end
+    return e.seq > historySeq
+  })
   const errorMessages = results.filter(e => e.data.message?.isError).map(text)
-  const passed = !row.fatal && (row.name === 'pressure' ? automatic.length > 0 && answer.includes(row.marker) : answer.includes('NESTED_OK') && answer.includes('LEAF_OK'))
-  return { case: row.name, sessionId: row.id, jobId: row.jobId, status: row.status, passed, fatal: row.fatal ?? null, steps: row.steps, route: row.route, answer: answer.slice(-1400), toolCalls: calls.map(e => e.data.name), toolErrors: errorMessages.length, sleepRejections: errorMessages.filter(t => /sleep/.test(t)).length, nativeWaitingGuideDelivered: all.some(e => e.type === 'system/message' && text(e).includes('end your turn instead of sleeping or polling')), automaticCompactions: automatic.map(e => ({ seq: e.seq, turn: e.data.turn })), pressureDiagnostics: row.diagnostics }
+  const passed = !row.fatal && (row.name === 'pressure'
+    ? automatic.length > 0 && historyShadowed && answer.includes(row.marker)
+    : answer.includes('NESTED_OK') && answer.includes('LEAF_OK'))
+  return { case: row.name, sessionId: row.id, jobId: row.jobId, status: row.status, passed, fatal: row.fatal ?? null, steps: row.steps, route: row.route, answer: answer.slice(-1400), toolCalls: calls.map(e => e.data.name), toolErrors: errorMessages.length, sleepRejections: errorMessages.filter(t => /sleep/.test(t)).length, nativeWaitingGuideDelivered: all.some(e => e.type === 'system/message' && text(e).includes('end your turn instead of sleeping or polling')), automaticCompactions: automatic.map(e => ({ seq: e.seq, turn: e.data.turn })), historyShadowed, pressureDiagnostics: row.diagnostics }
 }
 async function persist(state) {
   const value = JSON.stringify({ ids: [...state.ids], jobs: [...state.rows.values()].map(r => r.jobId), preset: state.preset }, null, 2)

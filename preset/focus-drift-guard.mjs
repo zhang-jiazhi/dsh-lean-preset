@@ -17,15 +17,15 @@
  *    (never tool outputs), framed as a historical anchor superseded by newer user
  *    instructions, and fail-open on any internal error.
  */
-import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261208-parallel'
-import { arbitrateStepNotice, clearStepNoticeSession } from './notice-bus.mjs?release=20261208-final'
+import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261213-redteam2'
+import { arbitrateStepNotice, clearStepNoticeSession } from './notice-bus.mjs?release=20261210-redteam'
+import { freshEvidence, foldEvidence, humanDirection, inWorkspace, splitHostPath, staleCheck, tagHostPath } from './session-evidence.mjs?release=20261214-redteam3'
 
 export const name = 'lean-focus-drift-guard'
 export const inject = []
 
 const NOTICE_SOURCE = `plugin:${name}`
 const READONLY_SINGLE_TOOLS = new Set(['read', 'grep', 'glob', 'read_image'])
-const WRITE_TOOLS = new Set(['write', 'edit', 'multi_edit', 'apply_patch'])
 const MAX_NOTICE_CHARS = 750
 const MAX_GOAL_CHARS = 280
 const MAX_FOLLOWUP_CHARS = 120
@@ -43,6 +43,7 @@ const DEFAULT_CONFIG = Object.freeze({
 })
 
 const KIND_CAPS_PER_TURN = Object.freeze({
+  'stale-check': 1,
   overthink: 2,
   'serial-micro': 1,
   'goal-anchor': 1,
@@ -56,25 +57,6 @@ const boundInt = (value, min, max, fallback) => {
 const clip = (text, max) => {
   const clean = String(text ?? '').replace(/\s+/g, ' ').trim()
   return clean.length <= max ? clean : `${clean.slice(0, max - 3)}...`
-}
-
-const extractUserText = (data) => {
-  const blocks = data?.content ?? data?.message?.content
-  if (!Array.isArray(blocks)) return ''
-  return blocks
-    .filter(b => b?.type === 'text' && typeof b.text === 'string')
-    .map(b => b.text)
-    .join('\n')
-    .trim()
-}
-
-const isHumanPromptEvent = (data) => {
-  const src = data?.source?.kind
-  if (typeof src === 'string' && src !== 'user') return false
-  const text = extractUserText(data)
-  if (text.length === 0) return false
-  if (text.startsWith('<system-reminder>')) return false
-  return true
 }
 
 const parseArgs = (raw) => {
@@ -101,11 +83,13 @@ const isSingleReadOnlyProbe = (tcalls) => {
 
 const receiptKind = (data) => {
   if (data?.source?.kind !== NOTICE_SOURCE || data.source.form !== 'notice' || typeof data.id !== 'string') return undefined
-  return /^lean-focus-(overthink|serial-micro|goal-anchor)-\d+-\d+$/.exec(data.id)?.[1]
+  return /^lean-focus-(overthink|serial-micro|goal-anchor|stale-check)-\d+-\d+$/.exec(data.id)?.[1]
 }
 
 function freshState() {
   return {
+    evidence: freshEvidence(),
+    warnedCheck: null,
     originalGoal: '',
     followUps: [],
     modifiedFiles: [],
@@ -124,7 +108,7 @@ function freshState() {
 
 function recordModifiedFile(state, rawPath) {
   if (typeof rawPath !== 'string' || rawPath.trim().length === 0) return
-  const short = rawPath.trim().split('/').slice(-2).join('/')
+  const short = rawPath.trim()
   const idx = state.modifiedFiles.indexOf(short)
   if (idx >= 0) state.modifiedFiles.splice(idx, 1)
   state.modifiedFiles.push(short)
@@ -133,12 +117,24 @@ function recordModifiedFile(state, rawPath) {
 
 function formatGoalSummary(state) {
   const lines = []
-  if (state.originalGoal) lines.push(`Goal: ${state.originalGoal}`)
-  if (state.followUps.length > 0) {
-    lines.push(`Later user constraints: ${state.followUps.map((f, i) => `(${i + 1}) ${f}`).join(' | ')}`)
+  // 最新人工转向排在历史目标之前，避免严格的通知长度上限截掉“只审查”等限制。
+  const latest = state.followUps.at(-1)
+  if (latest) lines.push(`Latest user direction: ${latest}`)
+  const goal = state.evidence?.goal || state.originalGoal
+  if (goal) lines.push(`Goal: ${clip(goal, MAX_GOAL_CHARS)}`)
+  if (state.evidence?.goal && state.originalGoal && !state.followUps.length) lines.push(`User direction: ${state.originalGoal}`)
+  if (state.followUps.length > 1) {
+    lines.push(`Earlier user directions: ${state.followUps.slice(0, -1).join(' | ')}`)
   }
   if (state.modifiedFiles.length > 0) {
-    lines.push(`Modified so far: ${state.modifiedFiles.join(', ')}`)
+    const activeHost = state.evidence?.host ?? null
+    const fmt = p => {
+      const { host, path: raw } = splitHostPath(p)
+      if (host !== activeHost) return p
+      const rel = inWorkspace(raw, state.evidence?.cwd)
+      return rel ? tagHostPath(rel, host) : p
+    }
+    lines.push(`Modified so far: ${state.modifiedFiles.map(fmt).join(', ')}`)
   }
   return lines.join('\n')
 }
@@ -149,7 +145,9 @@ export function buildFocusNotice(kind, state, config) {
     : ''
   const summary = formatGoalSummary(state)
   let body
-  if (kind === 'overthink') {
+  if (kind === 'stale-check') {
+    body = `The successful check ${JSON.stringify(state.evidence.check.cmd)} predates a confirmed file edit. Do not report the current revision as verified. If relevant, verify the changed code once or state what remains unverified.`
+  } else if (kind === 'overthink') {
     body = [
       `<focus-anchor trigger="overthink-breaker">`,
       `You spent ${state.overthinkStreak} consecutive steps with >${config.overthinkChars}-char reasoning and <=1 action. Stop speculative backtracking: pick the cheapest decisive read-only check (batched in parallel) or apply the concrete edit now.${todoNote}`,
@@ -173,7 +171,8 @@ export function buildFocusNotice(kind, state, config) {
       '</focus-anchor>',
     ].filter(Boolean).join('\n')
   }
-  return body.slice(0, MAX_NOTICE_CHARS)
+  const end = '\n</focus-anchor>'
+  return body.length > MAX_NOTICE_CHARS && body.endsWith(end) ? `${body.slice(0, MAX_NOTICE_CHARS - end.length - 1)}…${end}` : body.slice(0, MAX_NOTICE_CHARS)
 }
 
 export function apply(ctx, rawConfig = {}) {
@@ -203,7 +202,12 @@ export function apply(ctx, rawConfig = {}) {
 
   const observe = (session, event, replay = false) => {
     const state = stateFor(session)
+    const effect = foldEvidence(state.evidence, event, session.header?.cwd)
+    for (const p of effect?.changes ?? []) recordModifiedFile(state, p)
+    if (state.pending?.kind === 'stale-check' && !staleCheck(state.evidence)) state.pending = null
+    if (event.type === 'goal/change') state.pending = null
     if (event.type === 'turn/start' || event.type === 'turn/end') {
+      if (event.type === 'turn/end') state.evidence.check = null
       state.warningsThisTurn = 0
       state.warningsByKind = { overthink: 0, 'serial-micro': 0, 'goal-anchor': 0 }
       state.pending = null
@@ -231,13 +235,15 @@ export function apply(ctx, rawConfig = {}) {
         if (kind === 'overthink') state.overthinkStreak = 0
         else if (kind === 'serial-micro') state.serialMicroStreak = 0
         else if (kind === 'goal-anchor') state.stepsSinceAnchor = 0
+        else if (kind === 'stale-check') state.warnedCheck = state.evidence.check?.id
         if (state.standaloneTodoCount >= 2) state.standaloneTodoCount = 0
         state.pending = null
         state.injected = false
         return
       }
-      if (isHumanPromptEvent(event.data)) {
-        const text = extractUserText(event.data)
+      const text = humanDirection(event.data)
+      if (text) {
+        state.pending = null
         if (!state.originalGoal) {
           state.originalGoal = clip(text, MAX_GOAL_CHARS)
         } else {
@@ -245,6 +251,7 @@ export function apply(ctx, rawConfig = {}) {
           if (state.followUps.length > MAX_FOLLOWUPS) state.followUps.shift()
         }
         // Fresh user steering resets streak counters.
+        state.stepsSinceAnchor = 0
         state.overthinkStreak = 0
         state.serialMicroStreak = 0
       }
@@ -277,12 +284,6 @@ export function apply(ctx, rawConfig = {}) {
 
       if (tcalls.length === 1 && tcalls[0].name === 'todo_write') state.standaloneTodoCount += 1
 
-      for (const tc of tcalls) {
-        if (WRITE_TOOLS.has(tc.name)) {
-          const args = parseArgs(tc.arguments)
-          if (typeof args?.file_path === 'string') recordModifiedFile(state, args.file_path)
-        }
-      }
     }
   }
 
@@ -302,10 +303,11 @@ export function apply(ctx, rawConfig = {}) {
   const pickTrigger = (state, isSubagent) => {
     if (state.warningsThisTurn >= config.maxPerTurn) return undefined
     if (state.stepsSinceNotice < config.cooldownSteps) return undefined
+    if (canFireKind(state, 'stale-check') && staleCheck(state.evidence) && state.warnedCheck !== state.evidence.check.id) return 'stale-check'
     const mult = isSubagent ? config.subagentMultiplier : 1
     if (canFireKind(state, 'overthink') && state.overthinkStreak >= Math.ceil(config.overthinkStreak * mult)) return 'overthink'
     if (canFireKind(state, 'serial-micro') && state.serialMicroStreak >= Math.ceil(config.serialMicroSteps * mult)) return 'serial-micro'
-    if (canFireKind(state, 'goal-anchor') && state.originalGoal && state.stepsSinceAnchor >= Math.ceil(config.goalAnchorInterval * mult)) return 'goal-anchor'
+    if (canFireKind(state, 'goal-anchor') && (state.evidence.goal || state.originalGoal) && state.stepsSinceAnchor >= Math.ceil(config.goalAnchorInterval * mult)) return 'goal-anchor'
     return undefined
   }
 
@@ -319,12 +321,14 @@ export function apply(ctx, rawConfig = {}) {
     } catch { /* fail open */ }
   })
 
-  ctx.on('agent/pre-step', async ({ agent, step }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, step, messages }, next) => {
     const decision = await next()
     try {
       if (decision?.kind !== 'enter') return decision
       const incoming = Array.isArray(decision.messages) ? decision.messages : []
-      if (step === 1 && incoming.length === 0) return decision
+      // 新指令此时尚未写入历史。让本步先交付用户消息，过滤掉的输入也不能被提醒重新唤醒。
+      if (incoming.length === 0 && (step === 1 || messages?.length > 0)) return decision
+      if (incoming.some(m => m?.source?.kind === 'user' && humanDirection(m))) return decision
       const session = agent?.session
       if (!session) return decision
       const state = states.get(session) ?? scan(session)
@@ -355,7 +359,13 @@ export function apply(ctx, rawConfig = {}) {
           if (state.pending?.id === notice.id) state.pending = null
         },
       })
-      if (!accepted) return decision
+      if (!accepted) {
+        // Clear rejected advisory notice so it cannot linger as a zombie pending
+        // entry and fire stale on a later step after streaks reset.
+        state.injected = false
+        if (state.pending?.id === notice.id) state.pending = null
+        return decision
+      }
       state.injected = true
       return nextDecision
     } catch {

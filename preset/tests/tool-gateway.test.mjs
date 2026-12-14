@@ -109,14 +109,12 @@ test('gateway exposes a fixed schema and lists hidden tools', async () => {
   // the gateway; subagent is resident at top level and gateway-reachable in a
   // child. The old text claimed the opposite and sent the model to a dead end.
   assert.doesNotMatch(f.tool.description, /subagent\/workflow; goal\/job/)
-  assert.match(f.tool.description, /workflow_\*; goal tools .*jobs \(job_output\/job_list\/job_kill/)
+  assert.match(f.tool.description, /live capability manifest for tool families/)
   assert.match(f.tool.description, /bash\/read\/write\/edit\/apply_patch\/read_image/)
-  assert.match(f.tool.description, /batch \([^)]*aggregate visible tool results/)
   assert.match(f.tool.description, /`subagent` is resident at top level, `subagent_fork` is gateway-only there, and both are gateway-reachable from a delegation child/)
-  assert.ok(f.tool.description.indexOf('NOT gateway tools') < f.tool.description.indexOf('Example families'))
-  assert.match(f.tool.description, /Example families \(availability varies by session/)
+  assert.ok(f.tool.description.indexOf('NOT gateway tools') < f.tool.description.indexOf('live capability manifest for tool families'))
+  assert.doesNotMatch(f.tool.description, /Example families/)
   assert.doesNotMatch(f.tool.description, /session_send_message|propose_action|choro_\*/)
-  assert.match(f.tool.description, /playwright/)
   assert.match((await f.tool.execute({ action: 'list' }, { agent: {} })).text, /hidden_read/)
   assert.match((await f.tool.execute({ action: 'search', query: 'hidden' }, { agent: {} })).text, /hidden_read/)
   assert.match((await f.tool.execute({ action: 'search', query: 'hidden read' }, { agent: {} })).text, /hidden_read/)
@@ -312,6 +310,31 @@ test('missing canonical results are protocol errors, never successful empty outp
   assert.match((await f.tool.execute({ action: 'call', name: 'hidden_read', input: {} }, { agent: {} })).text, /completed with no output/)
 })
 
+test('single gateway calls reject mismatched, duplicate, empty and contradictory receipts', async () => {
+  const f = fixture(), args = { action: 'call', name: 'hidden_read', input: {} }
+  const ok = callId => ({ callId, result: { isError: false, value: 'verified' } })
+  for (const make of [() => [ok('wrong')], id => [ok(id), ok(id)], () => [ok(), ok()], () => [{ result: {} }],
+    () => [{ result: { isError: false, value: true, error: { message: 'denied' } } }]]) {
+    f.tools.execute = async ({ calls }) => ({ results: make(calls[0].id) })
+    await assert.rejects(f.tool.execute(args, { agent: {} }), /outcome unknown/)
+  }
+  f.tools.execute = async ({ calls }) => { throw Object.assign(new Error('interrupted'), { partial: { results: [ok(calls[0].id)] } }) }
+  assert.match((await f.tool.execute(args, { agent: {} })).text, /verified/)
+})
+
+test('interrupted batch rejects duplicate IDs and never guesses positional success', async () => {
+  const f = fixture()
+  f.tools.execute = async ({ calls }) => {
+    const result = (callId, value) => ({ callId, result: { isError: false, value } })
+    const results = [result(calls[1].id, 'kept'), result(calls[0].id, 'first'), result(calls[0].id, 'second'), result(undefined, 'unmatched')]
+    throw Object.assign(new Error('interrupted'), { partial: { results } })
+  }
+  const out = await f.tool.execute({ action: 'call', parallel: true, calls: Array.from({ length: 3 }, () => ({ name: 'hidden_read' })) }, { agent: {} })
+  assert.deepEqual(out.statuses.map(s => s.outcome ?? s.status), ['unknown', 'ok', 'unknown'])
+  assert.match(out.text, /kept/)
+  assert.doesNotMatch(out.text, /"(?:first|second|unmatched)"/)
+})
+
 test('partial batches keep successful content without recommending blind retries of unknown outcomes', async () => {
   const f = fixture()
   const image = { type: 'image', attachment: { attachmentId: 'kept-image', mediaType: 'image/png', width: 1, height: 1 } }
@@ -367,6 +390,59 @@ test('batch status schema keeps legacy statuses while admitting the unknown outc
   assert.equal(statusSchema.properties.outcome?.type, 'string')
   assert.ok(statusSchema.properties.outcome.enum.includes('unknown'))
   assert.deepEqual(statusSchema.required, ['index', 'name', 'status'])
+})
+
+test('gateway forwards one host batch; the legacy stateful case is conservative and keeps ordered receipts', async () => {
+  const f=fixture(), browser={...f.definitions.get('hidden_read'),name:'browser_fixture'};f.definitions.set(browser.name,browser);markGatewayEligible(browser)
+  let conclusions=0;const batches=[], contexts=[]
+  f.tools.execute=async ({calls,maxParallelToolCalls})=>{const values=calls.map(c=>JSON.parse(c.arguments).i);batches.push({values,maxParallelToolCalls});return {results:calls.map((c,i)=>({callId:c.id,result:{isError:false,value:values[i]}})),additionalContexts:values,concluded:true}}
+  const out=await f.tool.execute({action:'call',parallel:true,calls:Array.from({length:8},(_,i)=>({name:i<4?browser.name:'hidden_read',input:{i}}))},{agent:{},deferContext:x=>contexts.push(x),concludeTurn:()=>conclusions++})
+  assert.deepEqual(batches,[{values:[0,1,2,3,4,5,6,7],maxParallelToolCalls:1}]);assert.deepEqual(contexts,batches[0].values);assert.equal(conclusions,1);assert.deepEqual(out.statuses.map(s=>s.index),contexts)
+})
+
+test('serial and parallel batches return the same machine-readable unknown and not-started outcomes',async()=>{
+  for(const parallel of [false,true]){
+    const f=fixture();f.tools.execute=async({calls})=>({results:calls.map(c=>({callId:c.id,...(c.name==='hidden_read'?{result:{isError:false,value:'kept'}}:c.name==='hidden_context'?{result:{isError:true,error:{message:'aborted',info:{code:'ABORTED_BEFORE_DISPATCH'}}}}:{})}))})
+    const out=await f.tool.execute({action:'call',parallel,calls:[{name:'hidden_read'},{name:'hidden_image'},{name:'hidden_context'}]},{agent:{}})
+    assert.deepEqual(out.statuses.map(x=>x.outcome??x.status),['ok','unknown','not_started']);assert.match(out.text,/inspect their effects/)
+  }
+})
+
+test('single gateway failures preserve the hidden error code and outcome details', async () => {
+  const f = fixture()
+  f.tools.execute = async ({ calls }) => ({
+    results: [{
+      callId: calls[0].id,
+      result: {
+        isError: true,
+        error: { message: 'aborted before dispatch', info: { code: 'ABORTED_BEFORE_DISPATCH' } },
+        content: [{ type: 'text', text: 'Error: aborted before dispatch' }],
+      },
+    }],
+  })
+  await assert.rejects(
+    f.tool.execute({ action: 'call', name: 'hidden_read', input: {} }, { agent: {} }),
+    error => {
+      assert.equal(error.code, 'ABORTED_BEFORE_DISPATCH')
+      assert.equal(error.details.gatewayCalls[0].outcome, 'not_started')
+      return true
+    },
+  )
+})
+
+test('an interrupted executor preserves canonical committed IDs and leaves missing IDs unknown', async () => {
+  for (const parallel of [false,true]) {
+    const f=fixture();f.tools.execute=async ({calls})=>{throw Object.assign(new Error('executor interrupted'),{partial:{results:calls.filter(c=>c.name==='hidden_image').map(c=>({callId:c.id,result:{isError:false,value:'kept'}}))}})}
+    const result=await f.tool.execute({action:'call',parallel,calls:[{name:'hidden_read'},{name:'hidden_image'}]},{agent:{}})
+    assert.deepEqual(result.statuses.map(s=>s.outcome??s.status),['unknown','ok']);assert.match(result.text,/executor interrupted/);assert.match(result.text,/kept/)
+  }
+})
+
+test('forwards abort and the safe-target cap; native skipped receipts stay not_started', async () => {
+  const f=fixture(), c=new AbortController()
+  f.tools.execute=async({calls,maxParallelToolCalls,signal})=>{assert.equal(maxParallelToolCalls,4);assert.equal(signal,c.signal);c.abort();return {results:calls.map((call,i)=>({callId:call.id,result:i<4?{isError:false,value:true}:{isError:true,error:{message:'aborted',info:{code:'ABORTED_BEFORE_DISPATCH'}}}}))}}
+  const out=await f.tool.execute({action:'call',parallel:true,calls:Array.from({length:7},(_,i)=>({name:'hidden_read',input:{i}}))},{agent:{},signal:c.signal})
+  assert.deepEqual(out.statuses.map(s=>s.outcome??s.status),['ok','ok','ok','ok','not_started','not_started','not_started'])
 })
 
 test('batches with all unknown results still throw outcome-unknown errors', async () => {
@@ -526,6 +602,7 @@ test('lean skill tools are gateway-reachable and known loads need no preceding s
   const f = fixture()
   const result = await f.tool.execute({ action: 'call', name: 'skill_load', input: { name: 'x' } }, { agent: {}, signal: new AbortController().signal })
   assert.equal(result.text, 'hidden result')
+  assert.deepEqual(result.data, { ok: true })
   assert.equal(f.executed.length, 1)
   assert.equal(f.executed[0].calls[0].name, 'skill_load')
   const list = await f.tool.execute({ action: 'list' }, { agent: {} })

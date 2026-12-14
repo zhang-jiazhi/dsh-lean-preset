@@ -1,5 +1,5 @@
 export const name = 'lean-team-todo-progress'
-export const inject = ['loader', 'sessionProjections']
+export const inject = ['loader', 'sessionData']
 
 const RECORD = 'plugin:lean/team-todo-progress'
 const TASK_ID = /^task-\d+$/
@@ -22,7 +22,7 @@ function snapshotOf(todos) {
   return { counts, items, omitted: todos.length - items.length }
 }
 
-function projectionDefinition(z) {
+function stateDefinition(z) {
   const counter = z.number().int().nonnegative()
   const snapshot = z.object({
     counts: z.object({ pending: counter, in_progress: counter, completed: counter }),
@@ -103,7 +103,8 @@ export async function apply(ctx) {
     return
   }
   if (!z) return
-  const projection = await ctx.sessionProjections.register(projectionDefinition(z))
+  // 仅宿主读取，无客户端 wire 视图；由 SessionData 管理状态及持久缓存。
+  const stateHandle = await ctx.sessionData.register(stateDefinition(z))
   let live = true
   let warned = false
   ctx.effect(() => () => { live = false })
@@ -130,7 +131,7 @@ export async function apply(ctx) {
     if (!team || team.root === agent) return
     const { board, root } = team
     try {
-      const current = activeTask(projection.stateOf(root.session), agent.id)
+      const current = activeTask(stateHandle.stateOf(root.session), agent.id)
       if (!current) return
       const snapshot = snapshotOf(event.data?.todos)
       if (!snapshot) return
@@ -138,7 +139,7 @@ export async function apply(ctx) {
         if (!live || agents.get(session.id) !== agent || teamOf(agent)?.root !== root) return
         try {
           // 脱离源事件的发布栈；若期间改派、释放或增加了另一个任务，则不写。
-          const latest = activeTask(projection.stateOf(root.session), agent.id)
+          const latest = activeTask(stateHandle.stateOf(root.session), agent.id)
           if (latest?.id !== current.id || latest.epoch !== current.epoch) return
           if ((latest.progress?.sourceSeq ?? -1) >= event.seq) return
           if (JSON.stringify(latest.progress?.snapshot) === JSON.stringify(snapshot)) return
@@ -170,7 +171,7 @@ export async function apply(ctx) {
     const rows = detail ? [value] : value.tasks
     if (!Array.isArray(rows)) return decision
     try {
-      const state = projection.stateOf(team.root.session)
+      const state = stateHandle.stateOf(team.root.session)
       const decorated = rows.map(row => {
         const task = state.tasks[row.id]
         const p = task?.progress

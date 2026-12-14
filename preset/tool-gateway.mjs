@@ -87,10 +87,30 @@ const catalogFor = (ctx, agent) => {
   return { definitions, admissions, direct, conditional, visible }
 }
 
+// 兼容只返回 content/value 的旧执行器，但不能把空对象或矛盾的错误标记当成功。
+const canonical = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+  && (value.isError === true || (
+    (value.isError === false || value.isError === undefined) && value.error === undefined
+    && (Array.isArray(value.content) || value.value !== undefined)
+  ))
+
+// 单项、批量、部分提交共用一套对账。打断后不能按位置推断，重复 ID 没有唯一结论。
+function orderedReceipts(calls, entries, interruption) {
+  const rows = Array.isArray(entries) ? entries : []
+  if (interruption === undefined && rows.length === calls.length && rows.every(row => row?.callId === undefined)) return rows
+  const keyed = new Map()
+  for (const row of rows) {
+    if (typeof row?.callId !== 'string') continue
+    keyed.set(row.callId, keyed.has(row.callId) ? undefined : row)
+  }
+  return calls.map(({ id }) => keyed.get(id) ?? { unknownReason: keyed.has(id) ? 'duplicate call ID' : interruption })
+}
+
 const canonicalResultAt = (settled, index) => {
-  const result = Array.isArray(settled?.results) ? settled.results[index]?.result : undefined
-  if (result === null || typeof result !== 'object' || Array.isArray(result)) {
-    throw new Error(`tool result protocol error: missing canonical results[${index}].result; outcome unknown — inspect before retrying`)
+  const entry = Array.isArray(settled?.results) ? settled.results[index] : undefined
+  const result = entry?.result
+  if (!canonical(result)) {
+    throw new Error(`tool result protocol error: missing canonical results[${index}].result; outcome unknown — inspect before retrying${entry?.unknownReason ? ` (${entry.unknownReason})` : ''}`)
   }
   return result
 }
@@ -106,23 +126,60 @@ const innerFailureText = (result) => {
 }
 
 /** Preserve the hidden tool's canonical content, including image/file blocks. */
-const resultValue = (settled) => {
-  const result = canonicalResultAt(settled, 0)
-  if (result.isError === true) throw new Error(innerFailureText(result))
+const gatewayOutcomes = new WeakMap()
+const resultValue = (settled, toolName = 'single', exec = undefined) => {
+  let result
+  try {
+    result = canonicalResultAt(settled, 0)
+  } catch (error) {
+    const statuses = [{ index: 0, name: toolName, status: 'error', outcome: 'unknown', message: error.message }]
+    if (exec && gatewayOutcomes.has(exec)) {
+      gatewayOutcomes.set(exec, { statuses, errorInfo: { name: 'GatewayProtocolError', code: 'LEAN_GATEWAY_UNKNOWN_OUTCOME' } })
+    }
+    throw error
+  }
+  if (result.isError === true) {
+    const error = new Error(innerFailureText(result))
+    const code = result.error?.info?.code ?? result.error?.code
+    if (code !== undefined) error.code = code
+    if (result.error?.info !== undefined) error.info = result.error.info
+    const statuses = [{
+      index: 0,
+      name: toolName,
+      status: 'error',
+      message: error.message,
+      ...(code === 'ABORTED_BEFORE_DISPATCH' ? { outcome: 'not_started' } : code === 'ABORTED' ? { outcome: 'unknown' } : {}),
+    }]
+    error.details = { gatewayCalls: statuses }
+    if (exec && gatewayOutcomes.has(exec)) {
+      const errorInfo = result.error?.info ?? (code !== undefined
+        ? { name: code === 'ABORTED' || code === 'ABORTED_BEFORE_DISPATCH' ? 'AbortError' : 'Error', code }
+        : undefined)
+      gatewayOutcomes.set(exec, { statuses, errorInfo })
+    }
+    throw error
+  }
+  if (exec && gatewayOutcomes.has(exec)) {
+    gatewayOutcomes.set(exec, { statuses: [{ index: 0, name: toolName, status: 'ok' }] })
+  }
   const content = Array.isArray(result.content) ? result.content : undefined
   const text = (content ?? [])
     .filter((block) => block?.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text)
     .join('\n')
-  if (content !== undefined && content.length > 0) return { content, ...(text.length > 0 ? { text } : {}) }
-  if (result.value !== undefined) return { text: JSON.stringify(result.value, null, 2) }
+  if (content !== undefined && content.length > 0) return {
+    content,
+    ...(text.length > 0 ? { text } : {}),
+    ...(result.value !== undefined ? { data: result.value } : {}),
+  }
+  if (result.value !== undefined) return { text: JSON.stringify(result.value, null, 2), data: result.value }
   return { text: '(tool completed with no output)' }
 }
 
 /**
  * Batch form of `action="call"` (2026-11-01, from dsh-superagent's
  * `orchestrator_route`, which takes 1–20 decisions in one call): one gateway
- * call runs several hidden tools one after another and labels each result.
+ * call delegates several hidden tools to the host batch executor and labels each result.
  *
  * Preflight covers the mistakes that would otherwise strand a half-run batch:
  * every name must resolve, every input must be an object, and every required
@@ -131,9 +188,8 @@ const resultValue = (settled) => {
  * each tool, so a type error in a later item is reported as a partial failure,
  * not as an untouched batch; the call is not atomic.
  *
- * Execution is serialized (`maxParallelToolCalls: 1`): host 0.2.2-rc.2 fans
- * concurrency-safe tools out into a pool, so without the override a batch of
- * reads could overlap and "one after another" would be false.
+ * Execution defaults to serial. Explicit parallel batches let the host overlap
+ * only concurrency-safe targets while keeping exclusive calls in order.
  *
  * The old version concatenated text only, so an image result (screenshot,
  * read_image) disappeared and a mixed batch reported uniform success. Each item
@@ -142,9 +198,10 @@ const resultValue = (settled) => {
  * every item failed there is no content worth keeping, so the call throws and
  * error statistics see a real failure instead of a success text.
  */
-const batchResult = (settled, names) => {
+const batchResult = (settled, names, exec) => {
   const content = []
   const sections = []
+  const data = []
   const failed = []
   const statuses = []
   for (let index = 0; index < names.length; index += 1) {
@@ -164,13 +221,16 @@ const batchResult = (settled, names) => {
     }
     if (result.isError === true) {
       const message = innerFailureText(result)
-      failed.push({ name, message })
-      statuses.push({ index, name, status: 'error', message })
+      const code = result.error?.info?.code ?? result.error?.code
+      const extra = code === 'ABORTED_BEFORE_DISPATCH' ? { outcome: 'not_started' } : code === 'ABORTED' ? { outcome: 'unknown' } : {}
+      failed.push({ name, message, ...extra })
+      statuses.push({ index, name, status: 'error', message, ...extra })
       content.push({ type: 'text', text: `${label}\nERROR: ${message}` })
       sections.push(`${label}\nERROR: ${message}`)
       continue
     }
     statuses.push({ index, name, status: 'ok' })
+    if (result.value !== undefined) data.push({ index, name, value: result.value })
     const blocks = Array.isArray(result.content) ? result.content : []
     const text = blocks
       .filter((block) => block?.type === 'text' && typeof block.text === 'string')
@@ -185,10 +245,23 @@ const batchResult = (settled, names) => {
     if (blocks.length === 0) content.push({ type: 'text', text: body })
     sections.push(`${label}\n${body}`)
   }
-  if (failed.length === names.length) {
-    throw new Error(`batch failed: all ${names.length} call(s) failed — ${failed.map((item) => `${item.name}: ${item.message}`).join('; ')}`)
+  if (exec && gatewayOutcomes.has(exec)) {
+    gatewayOutcomes.set(exec, {
+      statuses,
+      errorInfo: failed.length === names.length ? { name: 'GatewayBatchError', code: 'LEAN_GATEWAY_BATCH_FAILED' } : undefined,
+    })
   }
-  if (failed.length === 0) return { text: sections.join('\n\n'), content, statuses }
+  if (failed.length === names.length) {
+    throw Object.assign(new Error(`batch failed: all ${names.length} call(s) failed — ${failed.map(item => `${item.name}: ${item.message}${item.outcome ? ` [${item.outcome}]` : ''}`).join('; ')}`), {
+      code: 'LEAN_GATEWAY_BATCH_FAILED', details: { gatewayCalls: statuses },
+    })
+  }
+  if (failed.length === 0) return {
+    text: sections.join('\n\n'),
+    content,
+    statuses,
+    ...(data.length > 0 ? { data } : {}),
+  }
   const retryHint = failed.some(item => item.outcome === 'unknown')
     ? 'Some items have outcome unknown — inspect their effects before retrying. Retry only failures verified safe to repeat.'
     : 'Failed items are labeled ERROR above; retry only failures verified safe to repeat.'
@@ -197,6 +270,7 @@ const batchResult = (settled, names) => {
     content: [{ type: 'text', text: summary }, ...content],
     text: `${summary}\n\n${sections.join('\n\n')}`,
     statuses,
+    ...(data.length > 0 ? { data } : {}),
   }
 }
 
@@ -552,38 +626,12 @@ const directToolText = (toolName, visible = new Set()) => visible.has(toolName)
 const GATEWAY_ARG_KEYS = new Set(['action', 'name', 'names', 'input', 'calls', 'parallel', 'query', 'offset', 'full_output'])
 const MAX_BATCH_PARALLEL = 4
 
-/** 有状态共享光标/页面家族：即使调用方传 parallel:true，同家族内仍按互斥锁自动串行。 */
-const statefulLockKeyOf = (toolName) => {
-  if (typeof toolName !== 'string') return null
-  if (toolName.startsWith('mcp__playwright') || toolName.startsWith('browser_')) return 'browser'
-  if (toolName.startsWith('terminal_') || toolName.startsWith('user_terminal_')) return 'terminal'
-  if (toolName === 'cua' || toolName.startsWith('cua_')) return 'cua'
-  if (toolName === 'enter_worktree' || toolName === 'exit_worktree') return 'worktree'
-  return null
-}
-
-const resolveRegistryTool = (ctx, toolName) => {
-  try {
-    if (typeof ctx?.tools?.get === 'function') {
-      const direct = ctx.tools.get(toolName)
-      if (direct !== undefined) return direct
-    }
-    const view = toolRegistryView(ctx?.tools)
-    return view?.registrations?.get(toolName)?.definition
-  } catch { /* fail closed */ }
-  return undefined
-}
-
-const isTargetConcurrencySafe = (ctx, toolName, input) => {
-  if (typeof toolName !== 'string' || toolName.length === 0 || statefulLockKeyOf(toolName) !== null) return false
-  const target = resolveRegistryTool(ctx, toolName)
-  if (typeof target?.isConcurrencySafe !== 'function') return false
-  try {
-    return target.isConcurrencySafe(input ?? {}) === true
-  } catch {
-    return false
-  }
-}
+/** 共享页面、终端与工作区状态：这些目标在网关批次中始终独占。 */
+const requiresExclusiveTarget = name => typeof name === 'string' && (
+  name.startsWith('mcp__playwright') || name.startsWith('browser_')
+  || name.startsWith('terminal_') || name.startsWith('user_terminal_')
+  || name === 'cua' || name.startsWith('cua_') || name === 'enter_worktree' || name === 'exit_worktree'
+)
 
 /** Common keys the model emits when it translates this schema into Chinese. */
 const ARG_ALIASES = new Map([
@@ -691,21 +739,12 @@ const unknownToolText = (definitions, toolName, hint, conditional = new Set(), v
 
 const definition = (ctx) => ({
   name: GATEWAY_NAME,
+  host: 'independent',
   description: [
-    '`tool_gateway`: stable gateway for LEAN tools hidden from your tool list; search/call them here.',
-    'NOT gateway tools — searching them only burns a round: your resident tools (bash/read/write/edit/apply_patch/read_image/multi_edit/grep/glob/ssh/skill_load/web_fetch …); Team tools only when this session lists them (list_agents/send_message/interrupt_agent/wait_agent/team_task_*). `subagent` is resident at top level, `subagent_fork` is gateway-only there, and both are gateway-reachable from a delegation child — check your own tool list. Call every resident tool directly.',
-    'DISCOVER UNFAMILIAR TOOLS FIRST: check the session capability manifest or use action="search" with a short family/keyword query. Known exact names and input shapes confirmed in this session may be called directly; search shows inline [args: ...] (*=required, ?=optional). Use list only after search has no useful hit. Spaces join a concept; commas split alternatives; follow paging offsets.',
-    'If arguments are unknown, use action="describe" (with name or names[] up to 8) first, then action="call". Calls go through normal approval and policy; for independent batch calls use calls[] with parallel:true (stateful browser/terminal/CUA families remain serialized automatically).',
-    '',
-    'Example families (availability varies by session; confirm with action="search" or action="list"):',
-    // 0.2.2-rc.2: the browser-use playwright-mcp provider is disabled in the
-    // desktop profile; the only mounted Playwright family is mcp-playwright's
-    // persistent profile. Promising the disabled server cost a dead search.
-    'browser_* sidebar browser; mcp__playwright-persist__* (logged-in profile); mcp__github__* (GitHub repos/issues/PRs); user_terminal_*; memory_* (long-term memory); session_* and search_history/history_context;',
-    'terminal_*; search aggregator (tavily_search/anysearch_search/exa_search/deepseek_search/deepseek_fetch/search_provider_status); translate_* (translate_text/translate_page);',
-    'present (tables/charts/cards); document_* (document_render/document_convert/document_recalculate); cordis_* (cordis_inspect); workflow_*; goal tools (create_goal/get_goal/update_goal); jobs (job_output/job_list/job_kill — background jobs auto-push output on completion; only call job_output if output was too large to inline);',
-    'dev_* (plugin development); enter_worktree / exit_worktree; cua (desktop GUI automation); batch (aggregate visible tool results); ralph;',
-    'skill_search (skill_load is resident — call directly); rule_load / rule_search; load_workspace_dependencies.',
+    'Use tool_gateway for hidden tools. NOT gateway tools: resident tools (bash/read/write/edit/apply_patch/read_image/grep/glob/run_code etc.) and Team tools (list_agents/send_message/interrupt_agent/wait_agent/team_task_*). Call these directly only when listed.',
+    '`subagent` is resident at top level, `subagent_fork` is gateway-only there, and both are gateway-reachable from a delegation child. Default to configured routing. Check `list_subagent_models` before overrides.',
+    'Discover unfamiliar tools first via the live capability manifest for tool families or action="search". Spaces join terms, commas separate alternatives. Follow paging offsets. Use list only if search misses.',
+    'Exact names and input shapes confirmed in this session may be called directly. Search shows [args: ...] (* required, ? optional). If arguments are unknown, use action="describe" with name or names[] (≤8). Calls keep normal approval and policy. Only dispatch is exclusive in the caller.',
     'Optional REA (v7, enabled on demand via `rea-mcp on` — check <available-capabilities> first): start from open_binary on a local path, then inspect_* / list_* on that target. Engine names (ida_*/idb_*/ghidra_*) are no longer top-level tools; do not guess them. Large status results are summarized with a complete result reference; full_output=true bypasses that summary.',
   ].join('\n'),
   parameters: {
@@ -730,12 +769,12 @@ const definition = (ctx) => ({
       calls: {
         type: 'array',
         maxItems: 8,
-        description: 'Batch call: no top-level name/input. Runs sequentially by default; pass parallel:true for independent calls. Escape double quotes inside strings (or split long text calls) to keep JSON valid.',
+        description: 'Batch of 1–8 targets. Omit top-level name/input. Check each status. Inspect unknown outcomes before retrying.',
         items: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' }, input: { type: 'object' } }, required: ['name'] },
       },
       parallel: {
         type: 'boolean',
-        description: 'For calls[] batches only. Set true ONLY for independent, order-insensitive calls (e.g. parallel searches or read-only lookups); defaults to false (sequential). Stateful browser/terminal/CUA families remain serialized automatically.',
+        description: 'For calls[] only, defaults to false. Use true for independent work; only host-classified safe targets may overlap (up to 4). Stateful and unclassified targets are ordered barriers.',
       },
     },
     required: ['action'],
@@ -747,6 +786,8 @@ const definition = (ctx) => ({
       properties: {
         text: { type: 'string' },
         content: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        // Single calls expose the typed value; batches expose an indexed array.
+        data: {},
         statuses: {
           type: 'array',
           items: {
@@ -754,7 +795,7 @@ const definition = (ctx) => ({
             properties: {
               index: { type: 'integer' }, name: { type: 'string' },
               status: { type: 'string', enum: ['ok', 'error'] }, message: { type: 'string' },
-              outcome: { type: 'string', enum: ['unknown'] },
+              outcome: { type: 'string', enum: ['unknown', 'not_started'] },
             },
             required: ['index', 'name', 'status'],
           },
@@ -771,20 +812,8 @@ const definition = (ctx) => ({
   },
   isConcurrencySafe(args) {
     if (args === null || typeof args !== 'object' || Array.isArray(args)) return false
-    const action = args.action ?? (Array.isArray(args.calls) ? 'call' : undefined)
-    if (action === 'search' || action === 'list' || action === 'describe') return true
-    if (action !== 'call') return false
-    if (Array.isArray(args.calls)) {
-      if (args.parallel !== true || args.calls.length === 0 || args.calls.length > 8) return false
-      return args.calls.every((item) => {
-        if (item === null || typeof item !== 'object') return false
-        const input = normalizeInput(item.input)
-        return isTargetConcurrencySafe(ctx, typeof item.name === 'string' ? item.name.trim() : '', input)
-      })
-    }
-    const toolName = typeof args.name === 'string' ? args.name.trim() : ''
-    const input = normalizeInput(args.input)
-    return isTargetConcurrencySafe(ctx, toolName, input)
+    // 外层分类只拿到参数，不知道实际 Agent 的私有目标；不预判其并发性。
+    return args.action === 'search' || args.action === 'list' || args.action === 'describe'
   },
   async execute(args, exec) {
     // A long Chinese session can make the model translate the schema itself:
@@ -904,19 +933,7 @@ const definition = (ctx) => ({
     if (missing.length > 0) {
       throw new Error(`invalid arguments for "${toolName}": missing required ${missing.map(key => `"${key}"`).join(', ')}. Required: ${schema.required.join(', ')}. Call action="describe" with name="${toolName}" for the exact schema.`)
     }
-    const settled = await executeGatewayTools(ctx, {
-      calls: [{
-        id: `gateway-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        name: toolName,
-        arguments: JSON.stringify(input ?? {}),
-      }],
-      agent: exec.agent,
-      signal: exec.signal,
-    }, new Map([[toolName, admissions.get(toolName)]]), eligibleRegistration)
-    for (const context of settled?.additionalContexts ?? []) exec.deferContext(context)
-    if (settled?.concluded === true) exec.concludeTurn()
-    const projected = await projectReaStatus(ctx, exec, toolName, canonicalResultAt(settled, 0), args.full_output)
-    return resultValue({ results: [{ result: projected }] })
+    return resultValue(await dispatchItems([{ name: toolName, input }], 1), toolName, exec)
 
     /** Validate every item first, then run them as one executor batch. */
     async function callBatch(items) {
@@ -949,121 +966,73 @@ const definition = (ctx) => ({
         }
         return { name, input }
       })
-      if (args.parallel === true && prepared.length > 1) {
-        return runParallelBatch(prepared)
+      const settled = await dispatchItems(prepared, args.parallel === true ? MAX_BATCH_PARALLEL : 1)
+      return batchResult(settled, prepared.map(item => item.name), exec)
+    }
+
+    // 一次提交给宿主，按实际作用域分类、排队、取消；只采信匹配调用 ID 的回执。
+    async function dispatchItems(items, maxParallelToolCalls) {
+      const calls = items.map(({ name, input }, i) => ({ id: `gateway-${Date.now()}-${i}-${Math.random().toString(36).slice(2)}`, name, arguments: JSON.stringify(input ?? {}) }))
+      // Preserve parent/rootCallId when called from inside run_code (PTC), and honor active
+      // remote exec.host selection (change_host) on top-level gateway calls so local-only tools
+      // still hit HOST_UNSUPPORTED and bound tools route to the selected remote host.
+      const selectedHost = exec?.parent === undefined
+        ? (exec?.agent?.ctx?.get?.('workingDirectory') ?? ctx.get?.('workingDirectory'))?.host?.(exec?.agent?.session)
+        : undefined
+      let settled, interruption
+      try {
+        settled = await executeGatewayTools(ctx, {
+          calls,
+          agent: exec.agent,
+          signal: exec.signal ?? new AbortController().signal,
+          maxParallelToolCalls,
+          ...(exec?.parent !== undefined ? { parent: exec.parent } : {}),
+          ...(exec?.rootCallId !== undefined ? { rootCallId: exec.rootCallId } : {}),
+          ...(selectedHost !== undefined ? { host: selectedHost } : {}),
+        },
+          new Map(items.map(({ name }) => [name, admissions.get(name)])), eligibleRegistration,
+          maxParallelToolCalls > 1 ? requiresExclusiveTarget : undefined)
+      } catch (error) {
+        settled = error?.partial
+        interruption = String(error?.cause?.message ?? error?.message ?? error)
       }
-      const settled = await executeGatewayTools(ctx, {
-        calls: prepared.map((item, index) => ({
-          id: `gateway-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
-          name: item.name,
-          arguments: JSON.stringify(item.input ?? {}),
-        })),
-        agent: exec.agent,
-        signal: exec.signal,
-        // One after another, as the schema promises by default: rc.2 otherwise pools
-        // concurrency-safe tools and starts later items before earlier ones
-        // finish (results stay model-ordered either way).
-        maxParallelToolCalls: 1,
-      }, new Map(prepared.map(({ name }) => [name, admissions.get(name)])), eligibleRegistration)
-      for (const context of settled?.additionalContexts ?? []) exec.deferContext(context)
+      const entries = orderedReceipts(calls, settled?.results, interruption)
+      const results = []
+      for (const [i,item] of items.entries()) {
+        const entry = entries[i]
+        results.push(canonical(entry?.result) ? { result: await projectReaStatus(ctx, exec, item.name, entry.result, args.full_output) } : entry)
+      }
+      if (Array.isArray(settled?.additionalContexts)) for (const context of settled.additionalContexts) exec.deferContext(context)
       if (settled?.concluded === true) exec.concludeTurn()
-      if (!Array.isArray(settled?.results)) return batchResult(settled, prepared.map(item => item.name))
-      const projected = { results: [] }
-      for (let index = 0; index < prepared.length; index += 1) {
-        const entry = settled?.results?.[index]
-        projected.results.push(entry?.result !== undefined && entry.result !== null && typeof entry.result === 'object'
-          ? { ...entry, result: await projectReaStatus(ctx, exec, prepared[index].name, entry.result, args.full_output) }
-          : entry)
-      }
-      return batchResult(projected, prepared.map(item => item.name))
+      return { results }
     }
 
-    /**
-     * Bounded parallel pool for `calls[]` with `parallel: true`:
-     * - Caps concurrency at MAX_BATCH_PARALLEL (4).
-     * - Auto-serializes stateful families (browser/terminal/CUA/worktree) via per-family mutex.
-     * - Preserves strict model ordering for results and deferred contexts.
-     * - Isolates per-item exceptions and drains cleanly on AbortSignal.
-     */
-    async function runParallelBatch(prepared) {
-      const outcomes = new Array(prepared.length)
-      const familyChains = new Map()
-      const withFamilyLock = (toolName, fn) => {
-        const key = statefulLockKeyOf(toolName)
-        if (key === null) return fn()
-        const prev = familyChains.get(key) ?? Promise.resolve()
-        const run = prev.catch(() => {}).then(fn)
-        familyChains.set(key, run)
-        return run
-      }
-
-      let cursor = 0
-      const workerCount = Math.min(MAX_BATCH_PARALLEL, prepared.length)
-      const runOne = async (index) => {
-        const item = prepared[index]
-        if (exec.signal?.aborted) {
-          outcomes[index] = {
-            result: { isError: true, content: [{ type: 'text', text: 'Aborted before dispatch.' }], error: { message: 'Aborted before dispatch.' } },
-            additionalContexts: [],
-            concluded: false,
-          }
-          return
-        }
-        try {
-          const settled = await withFamilyLock(item.name, async () => {
-            if (exec.signal?.aborted) {
-              return { results: [{ result: { isError: true, content: [{ type: 'text', text: 'Aborted before dispatch.' }], error: { message: 'Aborted before dispatch.' } } }], additionalContexts: [], concluded: false }
-            }
-            return executeGatewayTools(ctx, {
-              calls: [{
-                id: `gateway-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
-                name: item.name,
-                arguments: JSON.stringify(item.input ?? {}),
-              }],
-              agent: exec.agent,
-              signal: exec.signal ?? new AbortController().signal,
-            }, new Map([[item.name, admissions.get(item.name)]]), eligibleRegistration)
-          })
-          const raw = canonicalResultAt(settled, 0)
-          const projected = await projectReaStatus(ctx, exec, item.name, raw, args.full_output)
-          outcomes[index] = {
-            result: projected,
-            additionalContexts: Array.isArray(settled?.additionalContexts) ? settled.additionalContexts : [],
-            concluded: settled?.concluded === true,
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          outcomes[index] = {
-            result: { isError: true, content: [{ type: 'text', text: message }], error: { message } },
-            additionalContexts: [],
-            concluded: false,
-          }
-        }
-      }
-
-      await Promise.all(Array.from({ length: workerCount }, async () => {
-        while (true) {
-          const index = cursor
-          cursor += 1
-          if (index >= prepared.length) return
-          await runOne(index)
-        }
-      }))
-
-      // Commit contexts and conclusion strictly in original calls[] order.
-      let concluded = false
-      for (const item of outcomes) {
-        for (const context of item.additionalContexts) exec.deferContext(context)
-        if (item.concluded) concluded = true
-      }
-      if (concluded) exec.concludeTurn()
-      return batchResult({ results: outcomes.map(item => ({ result: item.result })) }, prepared.map(item => item.name))
-    }
   },
 })
 
 /** Register one fixed-schema gateway; the private catalog is resolved per call. */
 export function apply(ctx) {
+  // 原生工具抛错或被 signal 取消覆写为 ABORTED 时不调用 presentationMeta，且会丢弃非 HarnessError 的 info/details；
+  // 统一给同次网关单调用与 calls[] 批次补回逐项收据与结构化 error.info。
+  ctx.on?.('tools/execute', async (exec, next) => {
+    const isCall = exec.name === GATEWAY_NAME
+      && (Array.isArray(exec.arguments?.calls) || exec.arguments?.action === 'call')
+    if (!isCall) return next()
+    gatewayOutcomes.set(exec, null)
+    try {
+      const result = await next()
+      const outcome = gatewayOutcomes.get(exec)
+      if (!result?.isError || !outcome) return result
+      let patched = result
+      if (outcome.statuses && patched.meta?.gatewayCalls === undefined) {
+        patched = { ...patched, meta: { ...patched.meta, gatewayCalls: outcome.statuses } }
+      }
+      if (outcome.errorInfo && patched.error && patched.error.info === undefined) {
+        patched = { ...patched, error: { ...patched.error, info: outcome.errorInfo } }
+      }
+      return patched
+    } finally { gatewayOutcomes.delete(exec) }
+  })
   if (typeof ctx.tools.setRoot === 'function') {
     return prepareToolRegistry(ctx).then(() => { ctx.tools.register(definition(ctx)) })
   }

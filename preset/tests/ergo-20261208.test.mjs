@@ -10,12 +10,12 @@ import {
   OPEN_TODOS_OPEN,
   READ_OPEN,
   RECENT_COMMANDS_OPEN,
-} from '../compaction-file-ledger-entry-20261209-audit.mjs'
+} from '../compaction-file-ledger-entry-20261214-redteam3.mjs'
 import { findClosestSnippet, quickSyntaxCheck } from '../edit-recovery.mjs'
-import { applyAtomicEdits } from '../multi-edit-entry-20261208-ergo.mjs'
-import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261208-parallel.mjs'
-import { apply as applyNormalizer } from '../tool-call-normalizer-entry-20261209-audit.mjs'
-import { apply as applyGateway } from '../tool-gateway-entry-20261209-audit.mjs'
+import { applyAtomicEdits } from '../multi-edit-entry-20261214-redteam3.mjs'
+import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261214-redteam3.mjs'
+import { apply as applyNormalizer } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
+import { apply as applyGateway } from '../tool-gateway-entry-20261214-redteam3.mjs'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
 test('ergo-1: tool_gateway search embeds compact signatures and describe supports batch names[]', async t => {
@@ -138,6 +138,11 @@ test('ergo-2: edit-recovery closest snippet & zero-exec post-write syntax check'
   await writeFile(mdFile, 'not { valid } json or js\n')
 
   assert.equal(quickSyntaxCheck(validJson).ok, true)
+  assert.equal(quickSyntaxCheck(validJson, '\uFEFF{"key": 1}').ok, true)
+  for (const path of ['tsconfig.json', 'tsconfig.build.json', '/repo/.vscode/settings.json', 'C:\\repo\\.vscode\\launch.json', 'jsconfig.json', '.eslintrc.json']) {
+    assert.ok(quickSyntaxCheck(path, '{ // ok\n "key": true, }').ok, path)
+  }
+  assert.equal(quickSyntaxCheck('package.json', '{ // invalid\n "key": true }').ok, false)
   const badJsonRes = quickSyntaxCheck(badJson)
   assert.equal(badJsonRes.ok, false)
   assert.equal(badJsonRes.language, 'json')
@@ -165,7 +170,7 @@ test('ergo-3: tool-call-normalizer attaches edit closest snippet on failure and 
   }
   applyNormalizer(fakeCtx, { postWriteSyntaxCheck: true })
 
-  // 1) Native `edit` not-found failure receives closest numbered snippet automatically
+  // 1) Native `edit` not-found failure gets the base hint without bypassing read policy via raw fs.readFileSync
   const onExecute = hooks.get('tools/execute')
   const editExec = {
     name: 'edit',
@@ -178,11 +183,17 @@ test('ergo-3: tool-call-normalizer attaches edit closest snippet on failure and 
     content: [{ type: 'text', text: 'old_string was not found' }],
   }))
   const failText = failOut.content.map(b => b.text).join('\n')
-  assert.match(failText, /Closest lines in file:/)
-  assert.match(failText, /2 \| const beta = 2/)
+  assert.match(failText, /re-read the exact region/)
+  assert.doesNotMatch(failText, /Closest lines in file:/, 'normalizer must not bypass read policy with direct readFileSync')
 
   // 2) Valid post-write emits ZERO extra content blocks
   const onPost = hooks.get('tools/post-execute')
+  const jsonReceipt = await onPost(
+    { name: 'edit', arguments: { file_path: 'config.json' }, agent: { session: { header: { cwd: dir } } } },
+    { isError: false, value: { path: join(dir, 'current/config.json'), after: '{' } },
+    async () => ({ kind: 'accept', content: [] }),
+  )
+  assert.match(jsonReceipt.content[0].text, /syntax check FAILED \(json\)/)
   const okDecision = await onPost(
     { name: 'write', arguments: { file_path: targetJs }, agent: { session: { header: { cwd: dir } } } },
     { isError: false, content: [{ type: 'text', text: 'Wrote app.mjs' }] },
@@ -224,7 +235,7 @@ test('ergo-4: compaction-state-ledger preserves files + open todos + non-readonl
     { seq: 5, type: 'tool/call', data: { callId: 'c4', name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) } },
     { seq: 6, type: 'tool/result', data: { callId: 'c4', isError: true } },
     { seq: 7, type: 'tool/call', data: { callId: 'c5', name: 'bash', arguments: JSON.stringify({ command: 'npm run build' }) } },
-    { seq: 8, type: 'tool/result', data: { callId: 'c5', isError: false } },
+    { seq: 8, type: 'tool/result', data: { callId: 'c5', isError: false, meta: { leanBash: { kind: 'foreground', exitCode: 0 } } } },
     // Todo state (completed items excluded, open items kept)
     {
       seq: 9,
@@ -238,6 +249,8 @@ test('ergo-4: compaction-state-ledger preserves files + open todos + non-readonl
       },
     },
   ]
+  events.splice(2, 0, ...['c1','c2'].map(callId => ({ type: 'tool/result', data: { callId, isError: false } })))
+  events.forEach((event, index) => { event.seq = index + 1 })
   const session = {
     header: { cwd: '/repo' },
     ownEvents: () => events,

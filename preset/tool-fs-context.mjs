@@ -1,4 +1,4 @@
-import { apply as installContext } from './edit-failure-context.mjs?release=20261129-opt2'
+import { apply as installContext } from './edit-failure-context.mjs?release=20261213-redteam2'
 import { toolRegistryView, prepareToolRegistry, registryState, composableTools } from './tool-registry-compat.mjs'
 
 export const name = 'lean-tool-fs-context'

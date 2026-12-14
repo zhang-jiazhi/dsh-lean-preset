@@ -27,6 +27,11 @@
  * and remote port forwarding. Interactive work belongs to the terminal tool.
  */
 
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'lean-ssh-remote'
 
@@ -37,6 +42,44 @@ const DEFAULT_TIMEOUT_MS = 300_000
 const DEFAULT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 const DEFAULT_MAX_INLINE_BYTES = 6_000
 const DEFAULT_GRACE_MS = 3_000
+const DEFAULT_SPILL_DIR = join(homedir(), '.dsh', 'tmp', 'tool-outputs')
+const SPILL_MAX_AGE_MS = 24 * 60 * 60 * 1000
+const SPILL_MAX_FILES = 200
+const SPILL_PRUNE_INTERVAL_MS = 5 * 60 * 1000
+let lastSpillPruneAt = 0
+const SENSITIVE_OUTPUT_PATTERN = /(?:Authorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{12,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bsk-[A-Za-z0-9_-]{20,}\b|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)/
+/** Strict OpenSSH host alias / user@host[:port] token: never starts with `-`, no whitespace or control chars. */
+const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._:@][A-Za-z0-9._:@-]*$/
+
+function pruneSshSpills(dir) {
+  const now = Date.now()
+  if (now - lastSpillPruneAt < SPILL_PRUNE_INTERVAL_MS) return
+  lastSpillPruneAt = now
+  try {
+    const entries = readdirSync(dir)
+      .filter(f => f.startsWith('dsh-ssh-out-') && f.endsWith('.log'))
+      .map(f => {
+        const full = join(dir, f)
+        try { return { full, mtimeMs: statSync(full).mtimeMs } } catch { return null }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    for (let i = 0; i < entries.length; i += 1) {
+      if (i >= SPILL_MAX_FILES || now - entries[i].mtimeMs > SPILL_MAX_AGE_MS) {
+        try { unlinkSync(entries[i].full) } catch { /* best-effort */ }
+      }
+    }
+  } catch { /* best-effort */ }
+}
+
+export function validateSshHost(raw) {
+  const host = typeof raw === 'string' ? raw.trim() : ''
+  if (host.length === 0) throw new Error('ssh: `host` must be a non-empty OpenSSH host alias')
+  if (host.startsWith('-') || !SAFE_SSH_HOST_RE.test(host)) {
+    throw new Error('ssh: `host` must be a valid OpenSSH host alias (cannot start with "-" or contain whitespace/control characters)')
+  }
+  return host
+}
 
 /**
  * Remote-side watchdog. The local abort only ends the SSH client; a script the
@@ -89,6 +132,14 @@ const POWERSHELL_PROLOGUE = [
  */
 export function cleanClixml(text) {
   if (!text.includes('#< CLIXML')) return text
+  // 只解码完整信封，保留 SSH 客户端及原生程序在信封外写出的诊断。
+  const envelope = /^#< CLIXML[ \t]*(?:\r?\n)?<Objs\b[^>]*>[\s\S]*?<\/Objs>/gm
+  if (text.includes('<Objs')) return text.replace(envelope, decodeClixml)
+  // 兼容旧版直接在标记后拼接 Error 记录的格式。
+  return text.startsWith('#< CLIXML') && text.includes('<S S="Error">') ? decodeClixml(text) : text
+}
+
+function decodeClixml(text) {
   // PowerShell echoes the offending source line before the message; the line
   // itself is redundant once the script is visible in the tool call, so drop
   // any record that is exactly one of our own prologue lines.
@@ -104,11 +155,8 @@ export function cleanClixml(text) {
     .replace(/&amp;/g, '&')
     .trim())
     .filter(line => line.length > 0 && !prologueLines.has(line))
-  if (records.length === 0) {
-    // No error records: the envelope only carried progress noise.
-    return ''
-  }
-  return records.join('\n')
+  if (records.length) return records.join('\n')
+  return /<Obj S="progress"/.test(text) && !/<S S="(?!progress")/.test(text) ? '' : text
 }
 
 /**
@@ -116,22 +164,33 @@ export function cleanClixml(text) {
  * errors) and the end (final error, test summary) survive.
  *
  * @param {string} text - collected output.
- * @param {number} limit - maximum characters to keep.
+ * @param {number} limit - maximum UTF-8 bytes to keep.
  * @param {string} sink - path of the full-output file, for the marker.
  * @returns {string} the possibly truncated text.
  */
 export function middleTruncate(text, limit, sink) {
-  if (limit <= 0 || text.length <= limit) return text
-  const head = Math.floor(limit * 0.35)
-  const tail = limit - head
-  const dropped = text.length - head - tail
-  return [
-    text.slice(0, head),
-    '',
-    `… [${String(dropped)} chars omitted from the middle; full output: ${sink}] …`,
-    '',
-    text.slice(text.length - tail),
-  ].join('\n')
+  const source = Buffer.from(text, 'utf8')
+  if (limit <= 0 || source.length <= limit) return text
+  let headBytes = Math.floor(limit * 0.35)
+  let tailBytes = limit - headBytes
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const head = source.subarray(0, headBytes).toString('utf8').replace(/\uFFFD$/u, '')
+    const tailStart = Math.max(0, source.length - tailBytes)
+    let safeTailStart = tailStart
+    while (safeTailStart < source.length && (source[safeTailStart] & 0xc0) === 0x80) safeTailStart += 1
+    const tail = source.subarray(safeTailStart).toString('utf8')
+    const dropped = source.length - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(tail, 'utf8')
+    const marker = `… [${String(dropped)} bytes omitted from the middle; full output: ${sink}] …`
+    const markerBytes = Buffer.byteLength(marker, 'utf8')
+    const available = limit - markerBytes - 4
+    if (available <= 0) return Buffer.from(marker).subarray(0, limit).toString('utf8')
+    if (Buffer.byteLength(head, 'utf8') + Buffer.byteLength(tail, 'utf8') <= available) {
+      return [head, '', marker, '', tail].join('\n')
+    }
+    headBytes = Math.floor(available * 0.35)
+    tailBytes = available - headBytes
+  }
+  return source.subarray(0, limit).toString('utf8').replace(/\uFFFD$/u, '')
 }
 
 /**
@@ -177,43 +236,51 @@ function posixWatchdog(seconds) {
 }
 
 /**
- * PowerShell watchdog: spawn the real payload as a child, wait with a deadline,
- * and kill its process tree when the deadline passes.
+ * PowerShell watchdog: read the base64 UTF-16LE inner payload from stdin (so large
+ * scripts never double-expand argv past Windows cmd.exe's 8,191-char limit), spawn
+ * the child with `-EncodedCommand`, wait with a deadline, and kill its process tree.
  *
- * @param {string} encoded - the already base64 UTF-16LE payload.
  * @param {number} seconds - whole seconds to wait.
  * @returns {string} the wrapper program.
  */
-function powershellWatchdog(encoded, seconds) {
+const watchdogMarker = seconds => `[remote watchdog: killed the process tree after ${seconds}000 ms]`
+
+function powershellWatchdog(seconds) {
   return [
     POWERSHELL_PROLOGUE,
-    `$dshInner = '${encoded}'`,
+    '$dshInner = [Console]::In.ReadToEnd().Trim()',
     "$dshChild = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-OutputFormat','Text','-ExecutionPolicy','Bypass','-EncodedCommand',$dshInner) -NoNewWindow -PassThru",
     `if ($dshChild.WaitForExit(${String(seconds)}000)) { exit $dshChild.ExitCode }`,
     '& taskkill.exe /PID $dshChild.Id /T /F 2>&1 | Out-Null',
-    `Write-Output '[remote watchdog: killed the process tree after ${String(seconds)}000 ms]'`,
+    `Write-Output '${watchdogMarker(seconds)}'`,
     `exit ${String(REMOTE_TIMEOUT_EXIT_CODE)}`,
   ].filter(part => part.length > 0).join('\n')
 }
 
 /** Build the remote argv + stdin payload for one shell flavour. */
 export function buildInvocation(sshPath, { host, script, shell, workdir, extraArgs = [], remoteTimeoutMs }) {
+  const safeHost = validateSshHost(host)
   const base = [sshPath, '-o', 'BatchMode=yes']
   if (shell === 'powershell') {
     // -EncodedCommand sidesteps cmd.exe's quote rules AND PowerShell's
     // argument parsing; the payload is pure base64.
     const body = [
       POWERSHELL_PROLOGUE,
-      workdir === undefined ? '' : `Set-Location -LiteralPath '${workdir.replaceAll("'", "''")}'`,
+      workdir === undefined ? '' : `Set-Location -LiteralPath '${workdir.replaceAll("'", "''")}' -ErrorAction Stop`,
       script,
     ].filter(part => part.length > 0).join('\n')
-    // Nest the payload once more so the watchdog can re-launch it verbatim.
-    const program = remoteTimeoutMs === undefined
-      ? body
-      : powershellWatchdog(encodePowerShell(body), watchdogSeconds(remoteTimeoutMs))
+    const encodedBody = encodePowerShell(body)
+    if (remoteTimeoutMs === undefined) {
+      return {
+        argv: [...base, ...extraArgs, '--', safeHost, 'powershell', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedBody],
+        stdin: { data: '' },
+      }
+    }
+    // Pass the inner payload via stdin so the outer -EncodedCommand stays tiny (~600 chars).
+    const program = powershellWatchdog(watchdogSeconds(remoteTimeoutMs))
     return {
-      argv: [...base, ...extraArgs, host, 'powershell', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodePowerShell(program)],
-      stdin: { data: '' },
+      argv: [...base, ...extraArgs, '--', safeHost, 'powershell', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodePowerShell(program)],
+      stdin: { data: encodedBody },
     }
   }
   const body = workdir === undefined
@@ -221,13 +288,13 @@ export function buildInvocation(sshPath, { host, script, shell, workdir, extraAr
     : `cd -- ${posixQuote(workdir)} || exit 1\n${script}`
   if (remoteTimeoutMs === undefined) {
     // `bash -s` reads the program from stdin: argv stays ASCII-only.
-    return { argv: [...base, ...extraArgs, host, 'bash', '-s'], stdin: { data: body } }
+    return { argv: [...base, ...extraArgs, '--', safeHost, 'bash', '-s'], stdin: { data: body } }
   }
   // The watchdog reads the program from stdin and feeds it to the inner
   // `bash -s`, so the caller's script still never touches argv.
   const watchdog = posixWatchdog(watchdogSeconds(remoteTimeoutMs))
   return {
-    argv: [...base, ...extraArgs, host, 'bash', '-c', watchdog],
+    argv: [...base, ...extraArgs, '--', safeHost, 'bash', '-c', watchdog],
     stdin: { data: body },
   }
 }
@@ -274,6 +341,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'ssh',
+    host: 'independent',
     description: [
       'Run a complete script on a remote host over OpenSSH (host alias from ~/.ssh/config).',
       '* Send the WHOLE pipeline in one `script`: package → copy → build → test → `tail -c 4000` the log. One call, one exit code, one summary — do not chain several ssh calls for one build.',
@@ -281,7 +349,7 @@ export function apply(ctx, config = {}) {
       '* Runs with BatchMode=yes: a missing key fails immediately instead of hanging. It cannot answer a password prompt.',
       '* Non-zero exit is reported as output plus `[exit code: N]`, not thrown.',
       '* Long output is middle-truncated; the full text is saved to a temp file whose path is printed in the result.',
-      '* A remote watchdog enforces `timeoutMs` on the remote side too: POSIX runs the program under `timeout --signal=KILL`, PowerShell under `Start-Process` + `taskkill /T /F`. A remote kill reports exit code 124 and `[remote watchdog: …]`, so a timed-out build does not keep running.',
+      '* A remote watchdog enforces `timeoutMs` on the remote side too: POSIX runs the program under `timeout --signal=KILL`, PowerShell under `Start-Process` + `taskkill /T /F`. PowerShell watchdog kills include `[remote watchdog: …]`; POSIX watchdogs report their exit status without guessing when a script independently returned the same code.',
     ].join('\n'),
     parameters,
     output: {
@@ -296,8 +364,7 @@ export function apply(ctx, config = {}) {
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     async execute(args, exec) {
-      const host = typeof args.host === 'string' ? args.host.trim() : ''
-      if (host.length === 0) throw new Error('ssh: `host` must be a non-empty OpenSSH host alias')
+      const host = validateSshHost(args.host)
       const script = typeof args.script === 'string' ? args.script : ''
       if (script.trim().length === 0) throw new Error('ssh: `script` must contain the remote program to run')
       const shell = args.shell === 'powershell' ? 'powershell' : 'posix'
@@ -318,18 +385,44 @@ export function apply(ctx, config = {}) {
 
       const invocation = buildInvocation(sshBinary, { host, script, shell, workdir, extraArgs, remoteTimeoutMs: remoteLimitMs })
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(new Error(`timed out after ${String(limitMs)} ms`)), limitMs)
+      let deadlineExpired = false
+      let callerAborted = false
+      const timer = setTimeout(() => {
+        deadlineExpired = true
+        controller.abort(new Error(`timed out after ${String(limitMs)} ms`))
+      }, limitMs)
+      let onCallerAbort
       if (exec?.signal !== undefined) {
-        if (exec.signal.aborted) controller.abort(exec.signal.reason)
-        else exec.signal.addEventListener('abort', () => controller.abort(exec.signal.reason), { once: true })
+        if (exec.signal.aborted) {
+          callerAborted = true
+          controller.abort(exec.signal.reason)
+        } else {
+          onCallerAbort = () => {
+            callerAborted = true
+            controller.abort(exec.signal.reason)
+          }
+          exec.signal.addEventListener('abort', onCallerAbort, { once: true })
+        }
       }
+      const cleanupSignals = () => {
+        clearTimeout(timer)
+        if (onCallerAbort !== undefined) exec?.signal?.removeEventListener('abort', onCallerAbort)
+      }
+
+      const wd = exec?.agent?.ctx?.get?.('workingDirectory') ?? ctx.get?.('workingDirectory')
+      let spawnCwd
+      try {
+        const live = exec?.agent?.session && typeof wd?.get === 'function' ? wd.get(exec.agent.session) : undefined
+        if (typeof live === 'string' && live.length > 0) spawnCwd = live
+      } catch { /* fall back to session.header.cwd */ }
+      spawnCwd ??= exec?.agent?.session?.header?.cwd ?? process.cwd()
 
       const started = Date.now()
       let handle
       try {
         handle = ctx.subprocess.spawn({
           argv: invocation.argv,
-          cwd: exec?.agent?.session?.header?.cwd ?? process.cwd(),
+          cwd: spawnCwd,
           stdio: {
             stdin: invocation.stdin,
             stdout: { maxBytes: maxOutputBytes },
@@ -339,7 +432,7 @@ export function apply(ctx, config = {}) {
           graceMs: DEFAULT_GRACE_MS,
         })
       } catch (error) {
-        clearTimeout(timer)
+        cleanupSignals()
         throw new Error(`ssh: spawn failed: ${String(error)}`)
       }
 
@@ -347,7 +440,7 @@ export function apply(ctx, config = {}) {
       try {
         outcome = await handle.done
       } finally {
-        clearTimeout(timer)
+        cleanupSignals()
       }
       const elapsed = Math.max(0, Date.now() - started)
 
@@ -361,31 +454,44 @@ export function apply(ctx, config = {}) {
         // report the exit status alone.
       }
 
-      const cleanedStderr = cleanClixml(stderr)
+      const cleanedStderr = shell === 'powershell' ? cleanClixml(stderr) : stderr
       const combined = [stdout, cleanedStderr].filter(part => part.length > 0).join('\n')
-      const exitCode = outcome?.exitCode ?? (outcome?.status === 'killed' ? null : 0)
-      const timedOut = controller.signal.aborted
+      const exitCode = Number.isSafeInteger(outcome?.exitCode) ? outcome.exitCode : null
+      const signal = typeof outcome?.signal === 'string' && outcome.signal.length > 0 ? outcome.signal : null
+      const remoteWatchdog = shell === 'powershell' && remoteLimitMs !== undefined && exitCode === REMOTE_TIMEOUT_EXIT_CODE
+        && `\n${stdout.trimEnd()}`.endsWith(`\n${watchdogMarker(watchdogSeconds(remoteLimitMs))}`)
 
-      // Keep a full copy whenever the inline view would lose anything.
+      // Keep a full copy in a private, pruned directory unless sensitive tokens are present.
       let sink
-      if (combined.length > maxInlineBytes) {
-        const { writeFile, mkdtemp } = await import('node:fs/promises')
-        const { tmpdir } = await import('node:os')
-        const { join } = await import('node:path')
-        try {
-          const dir = await mkdtemp(join(tmpdir(), 'dsh-ssh-'))
-          sink = join(dir, 'output.txt')
-          await writeFile(sink, combined, 'utf8')
-        } catch {
-          sink = undefined
+      let sensitiveSkipped = false
+      if (Buffer.byteLength(combined, 'utf8') > maxInlineBytes) {
+        if (SENSITIVE_OUTPUT_PATTERN.test(combined)) {
+          sensitiveSkipped = true
+        } else {
+          try {
+            mkdirSync(DEFAULT_SPILL_DIR, { recursive: true, mode: 0o700 })
+            pruneSshSpills(DEFAULT_SPILL_DIR)
+            sink = join(DEFAULT_SPILL_DIR, `dsh-ssh-out-${randomUUID()}.log`)
+            writeFileSync(sink, combined, { encoding: 'utf8', mode: 0o600 })
+          } catch {
+            sink = undefined
+          }
         }
       }
 
-      const body = middleTruncate(combined, maxInlineBytes, sink ?? '(not saved)')
-      const notes = [`[exit code: ${exitCode === null ? 'killed' : String(exitCode)}; ${(elapsed / 1000).toFixed(1)}s]`]
-      if (timedOut) notes.push(`[timeout: aborted after ${String(limitMs)} ms]`)
-      if (exitCode === REMOTE_TIMEOUT_EXIT_CODE) {
-        notes.push(`[remote watchdog: the remote program was killed after its ${String(watchdogSeconds(remoteLimitMs ?? 0))}s deadline]`)
+      const body = middleTruncate(combined, maxInlineBytes, sink ?? (sensitiveSkipped ? '(spill skipped: sensitive token pattern)' : '(not saved)'))
+      const resultStatus = exitCode !== null
+        ? String(exitCode)
+        : signal !== null
+          ? `signal ${signal}`
+          : outcome?.status === 'killed' ? 'killed' : 'unknown'
+      const statusText = exitCode !== null ? `exit code: ${exitCode}` : `exit: ${resultStatus}`
+      const notes = [`[${statusText}; ${(elapsed / 1000).toFixed(1)}s]`]
+      if (deadlineExpired) notes.push(`[timeout: aborted after ${String(limitMs)} ms]`)
+      else if (callerAborted) notes.push('[aborted: caller signal]')
+      if (signal !== null) notes.push(`[signal: ${signal}]`)
+      if (remoteWatchdog) {
+        notes.push(`[remote watchdog: the remote program was killed after its ${watchdogSeconds(remoteLimitMs)}s deadline]`)
       }
       if (body.length === 0) notes.push('(no output)')
       return { text: [body, ...notes].filter(part => part.length > 0).join('\n') }

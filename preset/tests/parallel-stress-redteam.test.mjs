@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { isReadOnlyBashArgs, isReadOnlyBashCommand } from '../bash-readonly-check.mjs'
-import { apply as applyMultiEdit } from '../multi-edit-entry-20261208-ergo.mjs'
-import { apply as applyRules } from '../rules-hybrid-entry-20261208-parallel.mjs'
-import { apply as applySkills } from '../skills-on-demand-entry-20261209-audit.mjs'
-import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261208-parallel.mjs'
-import { apply as applyGateway } from '../tool-gateway-entry-20261209-audit.mjs'
+import { apply as applyMultiEdit } from '../multi-edit-entry-20261214-redteam3.mjs'
+import { apply as applyRules } from '../rules-hybrid-entry-20261214-redteam3.mjs'
+import { apply as applySkills } from '../skills-on-demand-entry-20261214-redteam3.mjs'
+import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261214-redteam3.mjs'
+import { apply as applyGateway } from '../tool-gateway-entry-20261214-redteam3.mjs'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -296,30 +296,31 @@ test('stress & redteam tool_gateway (real Agent): top-level parallel calls, call
   const source = { get: (name, scope) => agent.ctx.tools.get(name, scope) }
   const pipeline = new ToolExecutionPipeline(agent.ctx, source)
 
-  // Verify top-level isConcurrencySafe classification on live tool_gateway
+  // Verify top-level isConcurrencySafe classification on live tool_gateway:
+  // discovery actions (search/list/describe) run concurrently at top level, while
+  // action="call" is strictly exclusive in the caller (batch concurrency runs inside calls[] + parallel:true).
   const gw = agent.ctx.tools.get('tool_gateway', agent)
   assert.equal(gw.isConcurrencySafe({ action: 'search', query: 'browser' }), true)
+  assert.equal(gw.isConcurrencySafe({ action: 'list' }), true)
   assert.equal(gw.isConcurrencySafe({ action: 'describe', name: 'tavily_search' }), true)
-  assert.equal(gw.isConcurrencySafe({ action: 'call', name: 'tavily_search', input: {} }), true)
+  assert.equal(gw.isConcurrencySafe({ action: 'call', name: 'tavily_search', input: {} }), false)
   assert.equal(gw.isConcurrencySafe({ action: 'call', name: 'mcp__github__get_issue', input: {} }), false)
   assert.equal(gw.isConcurrencySafe({ action: 'call', name: 'browser_navigate', input: {} }), false)
-  assert.equal(gw.isConcurrencySafe({ action: 'call', parallel: true, calls: [{ name: 'tavily_search' }, { name: 'tavily_search' }] }), true)
+  assert.equal(gw.isConcurrencySafe({ action: 'call', parallel: true, calls: [{ name: 'tavily_search' }, { name: 'tavily_search' }] }), false)
   assert.equal(gw.isConcurrencySafe({ action: 'call', parallel: true, calls: [{ name: 'tavily_search' }, { name: 'browser_navigate' }] }), false)
 
-  // 1) Top-level parallel tool_gateway calls (4x tavily_search run 4-way concurrently)
+  // 1) Top-level tool_gateway action="call" stays exclusive in caller (peak === 1)
   peakInFlight = 0
   const topOut = await executeToolBatch({
     agent,
     signal: new AbortController().signal,
     calls: [
-      { id: 't0', name: 'tool_gateway', arguments: JSON.stringify({ action: 'call', name: 'tavily_search', input: { id: 'a', ms: 50 } }) },
-      { id: 't1', name: 'tool_gateway', arguments: JSON.stringify({ action: 'call', name: 'tavily_search', input: { id: 'b', ms: 50 } }) },
-      { id: 't2', name: 'tool_gateway', arguments: JSON.stringify({ action: 'call', name: 'tavily_search', input: { id: 'c', ms: 50 } }) },
-      { id: 't3', name: 'tool_gateway', arguments: JSON.stringify({ action: 'call', name: 'tavily_search', input: { id: 'd', ms: 50 } }) },
+      { id: 't0', name: 'tool_gateway', arguments: JSON.stringify({ action: 'call', name: 'tavily_search', input: { id: 'a', ms: 25 } }) },
+      { id: 't1', name: 'tool_gateway', arguments: JSON.stringify({ action: 'call', name: 'tavily_search', input: { id: 'b', ms: 25 } }) },
     ],
   }, pipeline)
-  assert.equal(peakInFlight, 4, 'top-level concurrency-safe tool_gateway calls must run 4-way in parallel')
-  assert.deepEqual(topOut.results.map(r => r.result.content[0].text), ['search:a', 'search:b', 'search:c', 'search:d'])
+  assert.equal(peakInFlight, 1, 'top-level tool_gateway dispatch must remain exclusive in the caller')
+  assert.deepEqual(topOut.results.map(r => r.result.content[0].text), ['search:a', 'search:b'])
 
   // 2) Top-level non-concurrency-safe MCP tool_gateway calls stay strictly exclusive (peak === 1)
   peakInFlight = 0
@@ -347,7 +348,8 @@ test('stress & redteam tool_gateway (real Agent): top-level parallel calls, call
   }, makeExec(new AbortController().signal))
   assert.equal(peakInFlight, 1, 'default calls[] without parallel:true must stay strictly sequential')
 
-  // 4) calls[] with parallel:true (8 items, reverse latencies): bounded <= 4, strictly ordered results & contexts
+  // 4) calls[] with parallel:true (8 items, reverse latencies): contiguous safe targets run in bounded pool <= 4,
+  // exclusive targets act as ordered barriers, results & deferred contexts preserve original calls[] order
   peakInFlight = 0
   deferred.length = 0
   const parRes = await gw.execute({
@@ -355,9 +357,9 @@ test('stress & redteam tool_gateway (real Agent): top-level parallel calls, call
     parallel: true,
     calls: [
       { name: 'tavily_search', input: { id: '0', ms: 90 } },
-      { name: 'mcp__github__get_issue', input: { id: '1', ms: 70 } },
+      { name: 'tavily_search', input: { id: '1', ms: 70 } },
       { name: 'tavily_search', input: { id: '2', ms: 50, fail: true } },
-      { name: 'mcp__github__get_issue', input: { id: '3', ms: 40 } },
+      { name: 'tavily_search', input: { id: '3', ms: 40 } },
       { name: 'tavily_search', input: { id: '4', ms: 30 } },
       { name: 'mcp__github__get_issue', input: { id: '5', ms: 20, fail: true } },
       { name: 'tavily_search', input: { id: '6', ms: 15 } },
@@ -366,14 +368,15 @@ test('stress & redteam tool_gateway (real Agent): top-level parallel calls, call
   }, makeExec(new AbortController().signal))
   assert.ok(peakInFlight >= 2 && peakInFlight <= 4, `parallel pool must be bounded in [2, 4], got ${peakInFlight}`)
   assert.deepEqual(parRes.statuses.map(s => s.status), ['ok', 'ok', 'error', 'ok', 'ok', 'error', 'ok', 'ok'])
-  assert.deepEqual(deferred.map(c => c.content[0].text), ['ctx:0', 'ctx:4', 'ctx:6'], 'deferred contexts must commit in original calls[] order')
+  assert.deepEqual(deferred.map(c => c.content[0].text), ['ctx:0', 'ctx:1', 'ctx:3', 'ctx:4', 'ctx:6'], 'deferred contexts must commit in original calls[] order')
   const rendered = parRes.content.map(b => b.text).join('\n')
   const idx0 = rendered.indexOf('search:0')
   const idx4 = rendered.indexOf('search:4')
   const idx7 = rendered.indexOf('issue:7')
   assert.ok(idx0 >= 0 && idx0 < idx4 && idx4 < idx7, 'rendered output must preserve original calls[] order')
 
-  // 5) Stateful browser/playwright family auto-serialized even under parallel:true, while searches run concurrently
+  // 5) Stateful browser/playwright family auto-serialized as ordered barriers even under parallel:true,
+  // while contiguous safe searches run concurrently
   peakInFlight = 0
   browserPeak = 0
   browserOrder.length = 0
@@ -382,8 +385,8 @@ test('stress & redteam tool_gateway (real Agent): top-level parallel calls, call
     parallel: true,
     calls: [
       { name: 'tavily_search', input: { id: 's1', ms: 50 } },
-      { name: 'browser_navigate', input: { id: 'b1', ms: 30 } },
       { name: 'tavily_search', input: { id: 's2', ms: 50 } },
+      { name: 'browser_navigate', input: { id: 'b1', ms: 30 } },
       { name: 'browser_snapshot', input: { id: 'b2', ms: 30 } },
       { name: 'mcp__playwright-persist__click', input: { id: 'b3', ms: 30 } },
     ],
@@ -394,7 +397,7 @@ test('stress & redteam tool_gateway (real Agent): top-level parallel calls, call
     'start:browser_snapshot:b2', 'end:browser_snapshot:b2',
     'start:mcp__playwright-persist__click:b3', 'end:mcp__playwright-persist__click:b3',
   ])
-  assert.ok(peakInFlight >= 2, 'independent searches must still run in parallel alongside stateful lock')
+  assert.ok(peakInFlight >= 2, 'independent contiguous searches must still run in parallel alongside stateful barriers')
 
   // 6) Reject invalid parallel usage (non-boolean or without calls[])
   await assert.rejects(() => gw.execute({ action: 'call', name: 'tavily_search', parallel: true, input: {} }, makeExec(new AbortController().signal)), /parallel only applies to calls\[\]/)
@@ -427,7 +430,7 @@ test('stress & redteam tool_gateway (real Agent): top-level parallel calls, call
         input: { id: `ab-${idx}` },
       })),
     }, makeExec(ac.signal)),
-    /batch failed: all 8 call\(s\) failed[\s\S]*Aborted before dispatch\./,
+    /batch failed: all 8 call\(s\) failed[\s\S]*aborted before dispatch/i,
   )
   assert.ok(abortDispatched <= 4, `aborted tail calls must not dispatch beyond pool size 4, got ${abortDispatched}`)
 
@@ -465,7 +468,7 @@ test('redteam local tools concurrencySafe flags and stable Object.is identity', 
   }
   applySkills(fakeCtx, { injectCapabilityManifest: false, restoreSlashGesture: false, skillIntentNudge: false })
   applyRules(fakeCtx, { rulesFile: '/nonexistent' })
-  applyMultiEdit(fakeCtx)
+  await applyMultiEdit(fakeCtx)
 
   assert.equal(registered.get('skill_search').isConcurrencySafe({}), true)
   assert.equal(registered.get('skill_load').isConcurrencySafe({}), true)

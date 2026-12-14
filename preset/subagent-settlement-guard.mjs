@@ -30,9 +30,10 @@
  *       After a real compaction checkpoint, echoes active running children and
  *       unverified deliverables once so the parent does not duplicate work.
  */
-import { isFailedCompaction } from './compaction-epoch.mjs'
+import { isFailedCompaction } from './compaction-epoch.mjs?release=20261214-redteam3'
 
-import { arbitrateStepNotice, clearStepNoticeSession } from './notice-bus.mjs?release=20261208-final'
+import { posix, win32 } from 'node:path'
+import { arbitrateStepNotice, clearStepNoticeSession } from './notice-bus.mjs?release=20261210-redteam'
 
 export const name = 'lean-subagent-settlement-guard'
 const NOTICE_SOURCE = `plugin:${name}`
@@ -56,10 +57,9 @@ const DELIVERABLE_EXTENSIONS = new Set([
 
 const NEGATIVE_PREFIX_RE = /(?:未改(?:任何)?|未修改|没有修改|不改|禁止修改|未动(?:任何)?|did not modify|without modifying|no changes to|untouched)\s*[:：]?\s*$/i
 
-const FILE_INSPECTION_TOOLS = new Set([
-  'read', 'bash', 'edit', 'write', 'apply_patch', 'str_replace_editor',
-  'grep', 'glob', 'tool_gateway', 'read_image',
-])
+const FILE_INSPECTION_TOOLS = new Set(['read', 'read_image', 'grep'])
+const DELIVERY_PREFIX = /(?:已(?:交付|生成|创建|写入|写好|产出|修改)|只写了|交付(?:文件|物)?[：:]|(?:delivered files|deliverables|artifacts|files (?:created|written|modified))\s*:|\b(?:created|wrote|generated|delivered|updated))\s*[：:]?\s*(?:[-*]\s+)?$/iu
+const DELIVERY_SUFFIX = /^\s*(?:已(?:写好|写入|生成|创建|交付|产出)|(?:was |is )(?:written|created|delivered)\b)/iu
 
 function positiveInt(value, fallback, max = 10) {
   if (!Number.isSafeInteger(value) || value < 1) return fallback
@@ -95,6 +95,7 @@ export function extractDeliverableFiles(text) {
   if (typeof text !== 'string' || text.length === 0) return []
   const found = []
   const seen = new Set()
+  let lastDeliveryEnd = -1
   const re = /(?:`([^`\n]{2,200})`|(?<![A-Za-z0-9_./:-])([A-Za-z0-9_@~-][A-Za-z0-9_./@~-]{1,180}\.[A-Za-z0-9]{1,10})(?![A-Za-z0-9_./-]))/g
   let match
   while ((match = re.exec(text)) !== null) {
@@ -105,7 +106,10 @@ export function extractDeliverableFiles(text) {
     const before = text.slice(Math.max(0, idx - 32), idx)
     if (/https?:\/\/\S*$/i.test(before) || /^https?:\/\//i.test(raw)) continue
     if (NEGATIVE_PREFIX_RE.test(before)) continue
-    if (raw.includes('*') || raw.includes(' ') || raw.includes('\t')) continue
+    if (raw.includes('*') || raw.includes('\t')) continue
+    // 引用、日志和代码标识符都不是交付声明；只延续明确声明中的并列清单。
+    const continued = lastDeliveryEnd >= 0 && /^(?:\s|[,，、&+]|与|和|及|\band\b|\n[-*] )*$/iu.test(text.slice(lastDeliveryEnd, idx))
+    if (!continued && !DELIVERY_PREFIX.test(text.slice(Math.max(0, idx - 100), idx)) && !DELIVERY_SUFFIX.test(text.slice(re.lastIndex, re.lastIndex + 40))) continue
 
     const clean = normalizePath(raw)
     if (!clean || clean.startsWith('.') || clean.endsWith('.')) continue
@@ -120,7 +124,8 @@ export function extractDeliverableFiles(text) {
     // Bare filename without slash must still have >= 2 chars stem; paths with '/' are strong signals
     if (!clean.includes('/') && stem.length < 2) continue
 
-    const key = clean.toLowerCase()
+    lastDeliveryEnd = re.lastIndex
+    const key = clean
     if (seen.has(key)) continue
     seen.add(key)
     found.push(clean)
@@ -155,12 +160,19 @@ function compactSettlementReceipt(message) {
   return { ...message, content: [{ type: 'text', text }] }
 }
 
-export function toolCallReferencesFile(toolName, argsString, filePath) {
+export function toolCallReferencesFile(toolName, argsString, filePath, cwd, deliveredCwd = cwd) {
   if (!FILE_INSPECTION_TOOLS.has(toolName)) return false
   if (typeof argsString !== 'string' || argsString.length === 0 || !filePath) return false
-  if (argsString.includes(filePath)) return true
-  const base = basenameOf(filePath)
-  return base.length >= 4 && argsString.includes(base)
+  let args
+  try { args = JSON.parse(argsString) } catch { return false }
+  const actual = args?.file_path ?? args?.path
+  if (typeof actual !== 'string' || !actual) return false
+  const key = (p, base) => {
+    const paths = /^[A-Za-z]:[\\/]|^\\\\/.test(base || p) ? win32 : posix
+    const normalized = base ? paths.resolve(base, p) : paths.normalize(p)
+    return paths === win32 ? normalized.toLowerCase() : normalized
+  }
+  return key(actual, cwd) === key(filePath, deliveredCwd)
 }
 
 export function toolCallTargetsChild(toolName, argsString, child) {
@@ -168,9 +180,13 @@ export function toolCallTargetsChild(toolName, argsString, child) {
     return false
   }
   if (typeof argsString !== 'string' || argsString.length === 0) return false
-  if (child.name && argsString.includes(child.name)) return true
-  if (child.childId && argsString.includes(child.childId)) return true
-  return false
+  let args
+  try { args = JSON.parse(argsString) } catch { return false }
+  if (toolName === 'tool_gateway') {
+    if (args?.action !== 'call' || args.name !== 'send_message') return false
+    args = args.input
+  } else if (toolName !== 'send_message') return false
+  return typeof args?.agent === 'string' && (args.agent === child.name || args.agent === child.childId)
 }
 
 function mentionsChild(text, child) {
@@ -180,9 +196,11 @@ function mentionsChild(text, child) {
   return false
 }
 
-function freshState() {
+function freshState(cwd) {
   return {
+    cwd,
     children: new Map(),
+    inspections: new Map(),
     currentTurn: 0,
     lastHumanSeq: -1,
     nudgesThisTurn: 0,
@@ -194,7 +212,7 @@ function freshState() {
 function stateFor(states, session) {
   let state = states.get(session)
   if (state === undefined) {
-    state = freshState()
+    state = freshState(session.header?.cwd)
     states.set(session, state)
   }
   return state
@@ -248,29 +266,43 @@ function extractMissedChildSettlement(events, minTimeMs) {
 
 function buildStopGateNotice(recovered, unconsumed) {
   const lines = []
+  const delivered = []
+  let remainingChars = MAX_NOTICE_CHARS
+  function append(child, heading, line) {
+    const block = heading ? `${heading}\n${line}` : line
+    const size = block.length + (lines.length ? 1 : 0)
+    if (size > remainingChars && lines.length) return false
+    lines.push(block.length > remainingChars ? `${block.slice(0, remainingChars - 1)}…` : block)
+    remainingChars -= size
+    delivered.push(child)
+    return true
+  }
   if (recovered.length > 0) {
-    lines.push('Recovered background subagent completion(s) whose settlement notice was missed:')
+    const heading = 'Recovered background subagent completion(s) whose settlement notice was missed:'
     for (const c of recovered) {
       const label = c.label ? ` ("${c.label}")` : ''
       const filePart = c.deliveredFiles.length > 0 ? ` | files: ${c.deliveredFiles.join(', ')}` : ''
       const snip = c.summarySnippet ? ` | summary: ${c.summarySnippet}` : ''
-      lines.push(`- ${c.name}${label} [${c.stopReason}]${filePart}${snip}`)
+      if (!append(c, c === recovered[0] && heading, `- ${c.name}${label} [${c.stopReason}]${filePart}${snip}`)) break
     }
   }
   if (unconsumed.length > 0) {
-    lines.push('Before finishing this turn, check recently settled subagent result(s) not yet inspected:')
+    const heading = 'Before finishing this turn, check recently settled subagent result(s) not yet inspected:'
     for (const c of unconsumed) {
       const label = c.label ? ` ("${c.label}")` : ''
+      let line
       if (c.stopReason === 'completed' && c.deliveredFiles.length > 0) {
-        lines.push(`- ${c.name}${label} [completed]: delivered ${c.deliveredFiles.join(', ')} (not opened yet). Read/verify key findings or explicitly state why skipped.`)
+        const remaining = c.deliveredFiles.filter(path => !c.readFiles.has(path))
+        line = `- ${c.name}${label} [completed]: delivered ${remaining.join(', ')} (not opened yet). Read/verify key findings or explicitly state why skipped.`
       } else if (c.stopReason !== 'completed') {
-        lines.push(`- ${c.name}${label} [${c.stopReason}]: stopped incomplete without follow-up. Decide whether to continue via send_message, inspect partial output, or explicitly take over.`)
+        line = `- ${c.name}${label} [${c.stopReason}]: stopped incomplete without follow-up. Decide whether to continue via send_message, inspect partial output, or explicitly take over.`
       } else {
-        lines.push(`- ${c.name}${label} [completed]: finished mid-turn; verify and integrate its findings before concluding.`)
+        line = `- ${c.name}${label} [completed]: finished mid-turn; verify and integrate its findings before concluding.`
       }
+      if (!append(c, c === unconsumed[0] && heading, line)) break
     }
   }
-  return lines.join('\n').slice(0, MAX_NOTICE_CHARS)
+  return { text: lines.join('\n'), delivered }
 }
 
 function buildCompactionAnchorNotice(running, unconsumed) {
@@ -301,6 +333,13 @@ export function apply(ctx, config = {}) {
 
   function observe(session, event, replay = false) {
     const state = stateFor(states, session)
+    if (event.type === 'workspace-root/change') {
+      const remoteHost = typeof event.data?.host?.id === 'string' && event.data.host.id.length > 0 ? event.data.host.id : null
+      const remoteCwd = remoteHost !== null && typeof event.data?.host?.cwd === 'string' && event.data.host.cwd.length > 0 ? event.data.host.cwd : undefined
+      state.host = remoteHost
+      state.cwd = remoteCwd ?? event.data?.cwd ?? session.header?.cwd
+      return
+    }
     if (event.type === 'turn/start') {
       if (Number.isSafeInteger(event.data?.turn)) state.currentTurn = event.data.turn
       state.nudgesThisTurn = 0
@@ -308,6 +347,7 @@ export function apply(ctx, config = {}) {
     }
     if (event.type === 'turn/end') {
       state.nudgesThisTurn = 0
+      state.inspections.clear()
       return
     }
     if (event.type === 'subagent/catalog') {
@@ -355,6 +395,10 @@ export function apply(ctx, config = {}) {
         const txt = textOfContent(event.data?.content)
         const files = extractDeliverableFiles(txt)
         if (files.length > 0) {
+          if (!child.deliveredCwd) {
+            child.deliveredCwd = state.cwd
+            child.deliveredHost = state.host ?? null
+          }
           child.deliveredFiles = [...new Set([...child.deliveredFiles, ...files])].slice(0, MAX_DELIVERABLE_FILES)
         }
         if (txt.trim().length > 0) {
@@ -399,6 +443,10 @@ export function apply(ctx, config = {}) {
         child.settledSeq = event.seq
         child.settledTurn = state.currentTurn
         child.settledTime = typeof event.time === 'number' ? event.time : child.settledTime
+        if ((!omittedClosing && files.length > 0) || !child.deliveredCwd) {
+          child.deliveredCwd = state.cwd
+          child.deliveredHost = state.host ?? null
+        }
         child.deliveredFiles = mergedFiles
         child.readFiles = new Set()
         if (!omittedClosing && txt.trim().length > 0) {
@@ -410,32 +458,47 @@ export function apply(ctx, config = {}) {
       }
       return
     }
+    if (event.type === 'tool/result') {
+      const data = event.data ?? {}
+      const id = data.callId ?? data.message?.toolCallId ?? data.message?.source?.callId
+      const inspections = state.inspections.get(id)
+      if (!inspections) return
+      state.inspections.delete(id)
+      if (data.error !== undefined || data.isError === true || data.message?.isError === true) return
+      for (const { child, seq, path, resume } of inspections) {
+        if (child.settledSeq !== seq || child.status !== 'settled') continue
+        if (resume) {
+          child.consumed = true
+          child.status = 'running'
+          child.spawnedSeq = event.seq
+          child.spawnedTime = event.time ?? child.spawnedTime
+          child.remindedSeq = null
+          continue
+        }
+        child.readFiles.add(path)
+        child.consumed = child.deliveredFiles.every(f => child.readFiles.has(f))
+      }
+      return
+    }
     if (event.type === 'tool/call') {
       const toolName = event.data?.name
       const argsString = typeof event.data?.arguments === 'string' ? event.data.arguments : ''
       if (typeof toolName !== 'string') return
+      const inspected = []
+      const cwd = state.cwd
       for (const child of state.children.values()) {
         if (toolCallTargetsChild(toolName, argsString, child)) {
-          if (child.status === 'settled') {
-            child.consumed = true
-            if (toolName === 'send_message') {
-              child.status = 'running'
-              child.spawnedSeq = event.seq
-              child.spawnedTime = typeof event.time === 'number' ? event.time : child.spawnedTime
-              child.remindedSeq = null
-            }
-          }
+          if (child.status === 'settled') inspected.push({ child, seq: child.settledSeq, resume: true })
           continue
         }
         if (child.status === 'settled' && !child.consumed && child.deliveredFiles.length > 0) {
+          if ((state.host ?? null) !== (child.deliveredHost ?? null)) continue
           for (const f of child.deliveredFiles) {
-            if (toolCallReferencesFile(toolName, argsString, f)) {
-              child.readFiles.add(f)
-            }
+            if (toolCallReferencesFile(toolName, argsString, f, cwd, child.deliveredCwd)) inspected.push({ child, seq: child.settledSeq, path: f })
           }
-          if (child.readFiles.size > 0) child.consumed = true
         }
       }
+      if (inspected.length && typeof event.data.callId === 'string') state.inspections.set(event.data.callId, inspected)
       return
     }
     if (event.type === 'assistant/message') {
@@ -470,7 +533,7 @@ export function apply(ctx, config = {}) {
   }
 
   function scan(session, skipSeq) {
-    const state = freshState()
+    const state = freshState(session.header?.cwd)
     states.set(session, state)
     if (typeof session.ownEvents === 'function') {
       for (const event of session.ownEvents()) {
@@ -492,7 +555,7 @@ export function apply(ctx, config = {}) {
   })
 
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
-    if (signal?.aborted || !agent?.session) return
+    if (signal?.aborted || !agent?.session || typeof agent.inject !== 'function') return
     const state = stateOf(agent.session)
     if (state.children.size === 0) return
     if (state.nudgesThisTurn >= maxNudgesPerTurn) return
@@ -510,6 +573,8 @@ export function apply(ctx, config = {}) {
           let obs
           try {
             obs = await query.observeSession(child.childId, { signal })
+            if (signal?.aborted) return
+            if (child.status !== 'running' || state.children.get(child.childId) !== child) continue
             const missed = extractMissedChildSettlement(obs?.events, Math.max(child.settledTime, child.spawnedTime))
             if (missed !== undefined && missed.turn !== child.recoveredTurn) {
               child.status = 'settled'
@@ -522,7 +587,7 @@ export function apply(ctx, config = {}) {
               child.readFiles = new Set()
               child.consumed = false
               child.recoveredTurn = missed.turn
-              child.remindedSeq = child.settledSeq
+              child.remindedSeq = null
               recovered.push(child)
             }
           } catch (error) {
@@ -545,16 +610,12 @@ export function apply(ctx, config = {}) {
       // human message) so historical settlements from earlier turns never re-fire.
       const recent = child.settledTurn === turn || (child.settledSeq !== null && child.settledSeq > state.lastHumanSeq)
       if (!recent) continue
-      child.remindedSeq = marker
       unconsumed.push(child)
     }
 
     if (recovered.length === 0 && unconsumed.length === 0) return
-    if (typeof agent.inject !== 'function') return
-
-    const text = buildStopGateNotice(recovered, unconsumed)
+    const { text, delivered } = buildStopGateNotice(recovered, unconsumed)
     if (!text) return
-    state.nudgesThisTurn += 1
     agent.inject({
       id: `lean-subagent-guard-stop-${String(turn)}-${++counter}`,
       role: 'user',
@@ -562,11 +623,11 @@ export function apply(ctx, config = {}) {
       source: {
         kind: NOTICE_SOURCE,
         form: 'notice',
-        summary: recovered.length > 0
-          ? `recovered ${recovered.length} missed subagent completion(s)`
-          : `verify ${unconsumed.length} settled subagent deliverable(s)`,
+        summary: `verify ${delivered.length} settled subagent result(s)`,
       },
     })
+    state.nudgesThisTurn += 1
+    for (const child of delivered) child.remindedSeq = child.settledSeq ?? -1
   })
 
   ctx.on('agent/pre-step', async ({ agent, step }, next) => {
