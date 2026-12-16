@@ -4,14 +4,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { apply as wrapShell } from '../shell-space-normalizer-020.mjs'
-import { apply as normalize } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
+import { apply as normalize } from '../tool-call-normalizer-entry-20261216-opt13.mjs'
 import { composableTools, mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
 const toolCall = (id, name, args) => ({ type: 'tool-call', id, name, arguments: JSON.stringify(args) })
 const textBlock = text => ({ type: 'text', text })
 const quoteShell = text => `'${text.replaceAll("'", "'\\''")}'`
 
-async function fixture(t, { foregroundWaitMs, jobsConfig = {} } = {}) {
+async function fixture(t, { foregroundWaitMs, jobsConfig = {}, inspectConfig = {} } = {}) {
   const { Context } = await runtime('@deepseek-ai/cordis')
   const { LlmAdapter } = await runtime('@deepseek-ai/dsh-llm')
   const { defineTool } = await runtime('@deepseek-ai/dsh-tools')
@@ -35,7 +35,7 @@ async function fixture(t, { foregroundWaitMs, jobsConfig = {} } = {}) {
   scoped.provide('leanShellParent', { shell: ctx.shell })
   await scoped.plugin({ name: 'overlap-test-shell', apply: wrapShell }, { foregroundWaitMs })
   await scoped.plugin(await runtime('@deepseek-ai/dsh-tool-bash'), {})
-  normalize(ctx, {})
+  normalize(ctx, inspectConfig)
 
   const loop = await mountAgentLoopTestHarness(ctx)
   const create = async plan => {
@@ -55,7 +55,7 @@ async function fixture(t, { foregroundWaitMs, jobsConfig = {} } = {}) {
       }
     }
     ctx.llm.registerAdapter(['async-fixture'], new Adapter())
-    agent = await loop.create('async-fixture', { provider: 'async-fixture', model: 'fixture' })
+    agent = await loop.create('async-fixture', { provider: 'async-fixture', model: 'fixture' }, { cwd, agentPreset: 'lean' })
     return agent
   }
   return { ctx, create, cwd, defineTool }
@@ -68,6 +68,65 @@ const start = agent => agent.followup({
 const notices = agent => agent.session.ownEvents()
   .filter(event => event.type === 'user/message' && event.data.source?.kind === 'tool-jobs')
   .map(event => event.data.content.map(block => block.text).join('\n'))
+
+test('同一 AgentLoop 文件查看分流省去一次重试，读取仍经原生权限管线', async t => {
+  const counts = []
+  for (const route of [false, true]) {
+    const { ctx, create, cwd } = await fixture(t, { inspectConfig: { guideNativeBashInspection: true, enforceNativeInspection: true, routeNativeReads: route } })
+    const local = await runtime('@deepseek-ai/dsh-fs-local')
+    await ctx.plugin(local.default ?? local, { cwd })
+    await ctx.plugin(await import('../tool-fs-context.mjs'), { readImage: false, applyPatch: false })
+    await writeFile(join(cwd, 'sample.md'), 'one\ntwo\nthree\n')
+    let requests = 0, calls = 0
+    ctx.tools.guard(e => { if (e.name === 'read') calls++ })
+    const agent = await create((request, subject, messages) => {
+      requests = request
+      if (request === 1) return toolCall('slice', 'bash', { command: "sed -n '2,2p' sample.md", description: 'View fixture range' })
+      const last = messages.findLast(m => m.role === 'tool')
+      if (request === 2 && last?.isError) return toolCall('manual', 'read', { file_path: 'sample.md', offset: 2, limit: 1 })
+      return textBlock('done')
+    })
+    start(agent)
+    await agent.whenIdle()
+    const results = agent.session.ownEvents().filter(e => e.type === 'tool/result')
+    const out = results.at(-1)?.data.message.content.map(b => b.text).join(' ') ?? ''
+    assert.match(out, /two/, out)
+    assert.doesNotMatch(out, /three/)
+    assert.equal(calls, 1)
+    counts.push(requests)
+    if (route) {
+      assert.equal(results.length, 1)
+      assert.match(out, /LEAN native read/)
+      const { ToolStep } = await runtime('@deepseek-ai/dsh-tools/pipeline')
+      const runBatch = commands => ctx.tools.execute({
+        agent, toolStep: ToolStep.capture(ctx.tools, agent), signal: new AbortController().signal,
+        calls: commands.map((command, i) => toolCall('inspect-' + i, 'bash', { command, description: 'View fixture lines' })),
+      })
+      const batch = await runBatch([
+        `cd '${cwd}' && head -n 1 sample.md`,
+        `cd '${cwd}' && sed -n '2,2p' sample.md`,
+        `cd '${cwd}' && nl -ba sample.md | sed -n '3,3p'`,
+        `cd '${cwd}' && cat missing.md`,
+        `cd '${cwd}/missing' && cat '${cwd}/sample.md'`,
+      ])
+      for (const [index, line] of ['one', 'two', 'three'].entries()) {
+        const result = batch.results[index].result
+        assert.equal(result.isError, false, result.error?.message)
+        assert.match(result.value.stdout.text, /^\[LEAN native read\]/)
+        assert.ok(result.value.stdout.text.includes(`${index + 1}: ${line}`))
+      }
+      assert.equal(batch.results[3].result.isError, true)
+      assert.match(batch.results[3].result.error.message, /missing\.md/)
+      assert.equal(batch.results[4].result.error?.info?.code, 'LEAN_NATIVE_INSPECTION')
+      assert.equal(calls, 5)
+      ctx.tools.guard(e => e.name === 'read' ? 'native read refused' : undefined)
+      const denied = await runBatch(['cat sample.md'])
+      assert.equal(denied.results[0].result.isError, true)
+      assert.match(denied.results[0].result.error.message, /native read refused/)
+    }
+  }
+  assert.deepEqual(counts, [3, 2])
+})
 
 for (const runInBackground of [true, false]) test(
   `${runInBackground ? '显式后台' : '前台自动转后台'}后同一 Agent 先执行独立步骤，再收到忙时作业回注`,

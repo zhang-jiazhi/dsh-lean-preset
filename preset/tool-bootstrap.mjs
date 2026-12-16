@@ -38,10 +38,10 @@
 import { createEpochPromotion, ownSessionEvents } from './compaction-epoch.mjs?release=20261214-redteam3'
 import { catalogFor, forgetCatalog, rememberCatalog } from './catalog-cache.mjs?release=20261028-022-exposure'
 import { markGatewayEligible, unmarkGatewayEligible } from './gateway-policy.mjs?release=20261106-fixes'
-import { sleepGuardReason, writeGuardReason } from './write-guard.mjs?release=20261213-redteam2'
-import { isReadOnlyBashArgs } from './bash-readonly-check.mjs?release=20261213-redteam2'
-import { withBashOutcome } from './bash-command-outcome.mjs?release=20261214-redteam3'
-import { withPatchEffects } from './session-evidence.mjs?release=20261214-redteam3'
+import { sleepGuardReason, writeGuardReason } from './write-guard.mjs?release=20261215-redteam4'
+import { isReadOnlyBashArgs } from './bash-readonly-check.mjs?release=20261216-netpar'
+import { withBashOutcome } from './bash-command-outcome.mjs?release=20261216-redteam5'
+import { withPatchEffects } from './session-evidence.mjs?release=20261216-opt13'
 import { prepareToolRegistry, installLeanToolRoot, isLeanProgramEntry, registryState, toolRegistryView, toolRegistrySchemas } from './tool-registry-compat.mjs'
 
 /** Cordis plugin name used by loader diagnostics. */
@@ -1017,13 +1017,15 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
    * exists.
    */
   const jobOutputResident = residentTools.includes('job_output') && subagentResidentTools.includes('job_output')
-  const bashParallelHint = 'For a slow build, test, broad search, or multi-step script, use `run_in_background: true` if useful independent work can overlap. Keep it foreground if all remaining work depends on the result. DSH delivers background completion; do not poll.'
+  const bashParallelHint = 'Builds, tests, Git and real CLI only. Use `read`/`grep`/`glob` for files, `run_code` for scripts. Check exit status before continuing. For a slow build or test, use `run_in_background: true` if useful independent work can overlap. Keep it foreground if all remaining work depends on the result. DSH delivers background completion; do not poll.'
   const TOOL_DESCRIPTION_HINTS = new Map([
     ['subagent', 'Default: omit provider, model and reasoning_effort together. For a required model, verify the allowed pair via tool_gateway action="call" name="list_subagent_models" first.'],
     ['edit', 'Use for a single targeted edit when you already have the exact current text; use `multi_edit` for several separated edits in one file, and prefer `edit`/`multi_edit` over scripted rewrites (`sed -i`, python heredoc).'],
     ['write', 'Use for new files or full rewrites; prefer `edit` or `multi_edit` for targeted changes.'],
-    ['read', 'When you know the paths, request independent files in the same step; use offset/limit for large files.'],
-    ['todo_write', 'Always batch `todo_write` in the same turn alongside your next substantive tool call(s); never spend a standalone turn only updating todos.'],
+    ['read', 'Known file: use offset/limit for ranges. Request independent files in the same step.'],
+    ['grep', 'Find text or symbols, optionally within a path. Batch independent patterns.'],
+    ['glob', 'Find paths by name or pattern. Skip discovery when paths are known.'],
+    ['todo_write', 'Pair progress updates with work. Close completed items before the final reply. Leave blocked items open.'],
     ['wait_agent', 'Only wait for a needed message. Use the shared task board when a decision needs current status, not as a polling loop.'],
     // Keep bash job-collection guidance aligned with the configured resident set.
     ['bash', jobOutputResident
@@ -1138,16 +1140,45 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
     })
   }
 
+  // 热重载后旧世代的 state.admitted 闭包会固定返回 false；绝不能让旧 state 决定过滤。
+  // 遇到非当前世代/缺失状态时先认领本世代 Agent 并同步一次，再读新 state。
+  const ensureExposureState = (agent) => {
+    if (!agent) return undefined
+    let state = resolveStateByAgent.get(agent)
+    if (state?.generation === GENERATION) return state
+    if (agent.session) {
+      try {
+        if (!managesAgent(agent)) observeAgent(agent, undefined)
+        if (managesAgent(agent)) syncExposure(agent.session)
+      } catch (error) {
+        warnOnce(`${name}: exposure resync failed: ${String((error && error.message) || error)}`)
+      }
+      state = resolveStateByAgent.get(agent)
+    }
+    return state
+  }
+
   const wrapResolve = (original) => async function (context) {
-    const resolved = await original.call(this, context)
     const agent = context?.agent
-    const state = resolveStateByAgent.get(agent)
-    if (state?.admitted !== undefined && !state.admitted()) return resolved
-    if (state === undefined) {
+    if (agent?.session) ensureExposureState(agent)
+    const resolved = await original.call(this, context)
+    let state = resolveStateByAgent.get(agent)
+    if (state?.generation !== GENERATION) {
       const preset = agent?.session?.header?.agentPreset
       if (preset !== undefined && preset !== 'lean') return resolved
-      throw new Error('LEAN resolve exposure state is unavailable for this Agent')
+      // 仍无本世代 state 时按当前配置直接投影，避免旧 state 造成目录全开或全空。
+      const names = [...resolved.view(agent)].map(([toolName]) => ({ name: toolName }))
+      const keep = keepToolsFor(agent, names)
+      state = {
+        generation: GENERATION,
+        admitted: managedAgents.get(agent),
+        keep,
+        preset,
+        teamNames: TEAM_TOOL_NAMES,
+        teamAllowed: new Set(teamToolsFor(names, agent?.session)),
+      }
     }
+    if (state?.admitted !== undefined && !state.admitted()) return resolved
     const allowed = new Set()
     for (const [toolName] of resolved.view(agent)) {
       const isTeam = state.teamNames.includes(toolName)
@@ -1177,13 +1208,15 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
       // reserved PTC transport and is admitted by the executor itself.
       return name === 'run_code' ? originalExecutable.call(this, name, scope, toolSet) : undefined
     }
+    if (agent?.session) ensureExposureState(agent)
     const state = resolveStateByAgent.get(agent)
-    if (state?.admitted !== undefined && !state.admitted()) return originalExecutable.call(this, name, scope, toolSet)
-    if (state === undefined) {
+    if (state?.generation !== GENERATION) {
       const preset = agent?.session?.header?.agentPreset
       if (preset !== undefined && preset !== 'lean') return originalExecutable.call(this, name, scope, toolSet)
+      // 无法取得本世代状态时只保留 run_code，绝不按旧 state fail-open。
       return name === 'run_code' ? originalExecutable.call(this, name, scope, toolSet) : undefined
     }
+    if (state?.admitted !== undefined && !state.admitted()) return originalExecutable.call(this, name, scope, toolSet)
     const isTeam = state.teamNames.includes(name)
     const allowed = name === 'run_code' || (isTeam ? state.teamAllowed.has(name) : state.keep.has(name))
     return allowed ? originalExecutable.call(this, name, scope, toolSet) : undefined
@@ -1237,7 +1270,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
       const registry = registryState(tools), key = registry.scopeOf(ctx)
       if (key === undefined) return // 无 standing preset 的独立用法仍按 Agent 装配。
       inPresetScope = agent => registry.scopeChainOf(agent).includes(key)
-      installLeanToolRoot(tools, scope => resolveStateByAgent.get(scope), describeWithHint)
+      installLeanToolRoot(tools, scope => ensureExposureState(scope), describeWithHint)
     })
     installResolveFilterOn(tools)
   }
@@ -1307,6 +1340,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
       installResolveFilterOn(agent?.ctx?.tools, agent)
       installWriteGuard(agent)
       resolveStateByAgent.set(agent, {
+        generation: GENERATION,
         admitted: managedAgents.get(agent),
         keep,
         preset: session?.header?.agentPreset,
@@ -1314,7 +1348,7 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
         teamAllowed: new Set(teamToolsFor(catalog, session)),
       })
       if (inPresetScope === undefined && typeof scopedTools?.setRoot === 'function') {
-        installLeanToolRoot(agent.ctx.tools, scope => resolveStateByAgent.get(scope), describeWithHint)
+        installLeanToolRoot(agent.ctx.tools, scope => ensureExposureState(scope), describeWithHint)
       }
     } catch (error) {
       warnOnce(`${name}: tool exposure sync failed: ${String((error && error.message) || error)}`)
@@ -1425,16 +1459,28 @@ export function apply(ctx, config) {  const source = config === undefined ? {} :
       }
     }
   }
+  // 新世代启动后立即接管既有 Agent，缩短热重载窗口内旧 state 的存活时间。
+  const syncExistingAgents = () => {
+    const currentAgents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+    for (const agent of currentAgents?.list?.() ?? []) {
+      try {
+        if (!observeAgent(agent, undefined)) continue
+        ensureExposureState(agent)
+      } catch (error) {
+        warnOnce(`${name}: existing agent exposure sync failed: ${String((error && error.message) || error)}`)
+      }
+    }
+  }
   const registryReady = installResolveFilter()
   let registryInitialized = registryReady === undefined
   if (registryReady !== undefined) {
     registryReady.then(() => {
       registryInitialized = true
-      if (pendingSyncBeforeReady) {
-        pendingSyncBeforeReady = false
-        flushToolsChange()
-      }
+      pendingSyncBeforeReady = false
+      syncExistingAgents()
     }, () => {})
+  } else {
+    syncExistingAgents()
   }
 
   ctx.on('tools/change', () => {

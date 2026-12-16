@@ -21,7 +21,7 @@ import { dirname, join } from 'node:path'
 import { isFailedCompaction, ownSessionEvents } from './compaction-epoch.mjs?release=20261214-redteam3'
 import { isGatewayEligible } from './gateway-policy.mjs?release=20261106-fixes'
 import { prepareToolRegistry, toolRegistryView } from './tool-registry-compat.mjs'
-import { explainSkill } from './skill-provenance.mjs?release=20261205-skill-provenance'
+import { explainSkill } from './skill-provenance.mjs?release=20261214-fix4'
 import { arbitrateStepNotice } from './notice-bus.mjs?release=20261210-redteam'
 
 const contentDigest = text => createHash('sha256').update(text).digest('hex')
@@ -177,6 +177,7 @@ function freshManifestState() {
     compactedReinjectSkills: new Set(),
     explicitBoostThisTurn: false,
     turnToolCalls: 0,
+    pendingDelegations: new Map(),
     turnDelegated: false,
     boostGateNudged: false,
   }
@@ -187,26 +188,27 @@ function resetTurnTracking(state) {
   state.compactedReinjectSkills.clear()
   state.explicitBoostThisTurn = false
   state.turnToolCalls = 0
+  state.pendingDelegations.clear()
   state.turnDelegated = false
   state.boostGateNudged = false
 }
 
-function isDelegationToolCall(name, rawArgs) {
-  if (DELEGATION_TOOLS.has(name)) return true
-  if (name !== 'tool_gateway') return false
+function delegationKind(name, rawArgs) {
+  if (DELEGATION_TOOLS.has(name)) return 'single'
+  if (name !== 'tool_gateway') return undefined
   try {
     const parsed = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs
-    if (!parsed || typeof parsed !== 'object' || parsed.action !== 'call') return false
-    if (DELEGATION_TOOLS.has(parsed.name)) return true
-    if (Array.isArray(parsed.calls) && parsed.calls.some(item => DELEGATION_TOOLS.has(item?.name))) return true
-  } catch { /* ignore malformed args */ }
-  return false
+    if (!parsed || (parsed.action !== undefined && parsed.action !== 'call')) return undefined
+    if (Array.isArray(parsed.calls)) return parsed.calls.some(item => DELEGATION_TOOLS.has(item?.name)) ? 'batch' : undefined
+    if (DELEGATION_TOOLS.has(parsed.name)) return 'single'
+  } catch { /* 无效参数不能证明已委派。 */ }
 }
 
 // 只在来源元数据中保存可见名称，不把目录或技能正文重复塞入模型消息。
 function catalogReceipt(snapshot) {
+  // 始终持久化可见名称，供继承/分叉子会话在没有 pendingSnapshot 时恢复冻结集合。
   const catalog = { skills: [...snapshot.skills], gatewayUnits: [...snapshot.gatewayUnits] }
-  return Buffer.byteLength(JSON.stringify(catalog)) <= 16384 ? { catalog } : {}
+  return { catalog }
 }
 
 function acceptManifest(state, message) {
@@ -268,7 +270,31 @@ function observeManifest(state, event) {
   }
   if (event.type === 'tool/call') {
     state.turnToolCalls += 1
-    if (isDelegationToolCall(event.data?.name, event.data?.arguments)) state.turnDelegated = true
+    const { name, callId, arguments: args } = event.data ?? {}
+    if (!state.turnDelegated && typeof callId === 'string') {
+      const kind = delegationKind(name, args)
+      if (kind) state.pendingDelegations.set(callId, kind)
+    }
+    return
+  }
+  // run_code 内创建子代理时，父会话可能只有创建记录，没有顶层 subagent 调用。
+  if (event.type === 'subagent/catalog' && typeof event.data?.childId === 'string' && event.data.childId) {
+    state.turnDelegated = true
+    state.pendingDelegations.clear()
+    return
+  }
+  if (event.type === 'tool/result') {
+    const { message, meta } = event.data ?? {}
+    const id = message?.toolCallId
+    const kind = state.pendingDelegations.get(id)
+    if (!kind) return
+    state.pendingDelegations.delete(id)
+    // 批次整体成功时，实际委派项仍可能报错。
+    if (kind === 'batch') {
+      if (Array.isArray(meta?.gatewayCalls) && meta.gatewayCalls.some(item => item?.status === 'ok' && DELEGATION_TOOLS.has(item.name))) {
+        state.turnDelegated = true
+      }
+    } else if (message?.isError === false) state.turnDelegated = true
     return
   }
   if (event.type === 'user/message') acceptManifest(state, event.data)
@@ -436,7 +462,7 @@ const KNOWN_MCP_HINTS = {
 
 const KNOWN_PLUGIN_FAMILIES = [
   { key: 'browser-side', match: n => n.startsWith('browser_'), label: '`browser_*`（侧栏可见浏览器）', hint: '先 browser_snapshot 取 ref 再 browser_act，与用户共享登录态' },
-  { key: 'search-agg', match: n => ['tavily_search', 'anysearch_search', 'exa_search', 'deepseek_search', 'deepseek_fetch', 'search_provider_status'].includes(n), label: '联网搜索（`tavily_search`/`anysearch_search`/`exa_search`/`deepseek_search`/`deepseek_fetch`）', hint: '查最新文档、外部网页与资料' },
+  { key: 'search-agg', match: n => ['tavily_search', 'anysearch_search', 'exa_search', 'deepseek_search', 'deepseek_fetch', 'search_provider_status'].includes(n), exactNames: true, label: '扩展联网搜索（语义/垂类检索与全文抓取）' },
   { key: 'mneme-mem', match: n => n.startsWith('memory_'), label: '`memory_*`（长期记忆）', hint: '保存/检索跨会话偏好与事实' },
   { key: 'mneme-choro', match: n => n.startsWith('choro_'), label: '`choro_*`（知识图谱页）', hint: '检索模块图谱与结构化知识页' },
   { key: 'search-history', match: n => n === 'search_history' || n === 'history_context', label: '`search_history`/`history_context`', hint: '检索历史 DSH 会话上下文' },
@@ -479,7 +505,7 @@ const KNOWN_PLUGIN_FAMILIES = [
 const DEFAULT_RESIDENT_TOOLS = new Set([
   'bash', 'ssh', 'read', 'grep', 'glob', 'write', 'edit', 'multi_edit', 'apply_patch',
   'run_code', 'todo_write', 'read_image', 'subagent', 'ask_user_question',
-  'tool_gateway', 'exit_plan_mode', 'skill_load', 'send_message', 'web_fetch',
+  'tool_gateway', 'exit_plan_mode', 'skill_load', 'send_message', 'web_search', 'tavily_search', 'web_fetch',
 ])
 const TEAM_TOOLS = new Set([
   'list_agents', 'interrupt_agent', 'wait_agent', 'spawn_teammate',
@@ -577,10 +603,23 @@ export function renderDynamicPluginIndex(ctx, agent, maxChars = DEFAULT_MAX_PLUG
     lines.push(`- **扩展插件 \`${prefix}\`**（${list.length}）：${sample}`)
   }
 
+  // 截断时预留“还有 N 项”提示位，避免插件/MCP 家族被静默隐藏。
+  const markerFor = count => `- …另有 ${count} 个插件/MCP 家族未列出，请用 tool_gateway list 查看。`
   let out = ''
+  let included = 0
   for (const line of lines) {
-    if (out.length > 0 && out.length + line.length + 1 > maxChars) break
-    out = out.length === 0 ? line : `${out}\n${line}`
+    const remaining = lines.length - included - 1
+    const reserve = remaining > 0 ? markerFor(remaining).length + 1 : 0
+    const next = out.length === 0 ? line : `${out}\n${line}`
+    if (next.length + reserve > maxChars) break
+    out = next
+    included++
+  }
+  const omitted = lines.length - included
+  if (omitted > 0) {
+    const marker = markerFor(omitted)
+    if (out.length > 0 && out.length + marker.length + 1 <= maxChars) out = `${out}\n${marker}`
+    else if (out.length === 0) out = marker.slice(0, maxChars)
   }
   return out
 }
@@ -594,9 +633,48 @@ const INTENT_RULES = [
   { domain: 'macos-debug', pattern: /codesign|gatekeeper|keychain|launchd|\.app.{0,6}(?:崩溃|闪退|打不开)/i, matchSkill: n => n === 'macos-app-debug' },
   { domain: 'net-debug', pattern: /抓包|端口冲突|端口被占用|mitmproxy|wireshark|proxy.{0,6}拦截/i, matchSkill: n => n === 'process-net-debug' },
   { domain: 'git-trouble', pattern: /merge conflict|合并冲突|detached head|git.{0,8}恢复|丢失.{0,6}commit|worktree/i, matchSkill: n => n === 'git-troubleshooting' || n === 'using-git-worktrees' },
+  { domain: 'deep-research', pattern: /深度调研|deep\s*research|全面调研|技术(?:选型|对比)报告|系统调研/i, optOut: /deep[- ]?research|深度调研|全面调研/i, matchSkill: n => n === 'deep-research' },
+  { domain: 'frontend-ui', pattern: /(?:新建|设计|搭建|重做|重构|美化).{0,10}(?:前端页面|网页界面|视觉布局|ui\s*组件|落地页|landing\s*page|(?:仪表盘|dashboard)(?![^\n]{0,12}(?:后端|接口|api\b|sql\b|数据库|查询逻辑|服务)))/i, optOut: /frontend[- ]?design|web[- ]?aesthetics|前端设计/i, matchSkill: n => ['frontend-design', 'web-aesthetics'].includes(n) },
+  { domain: 'ssh-setup', pattern: /(?:配置|排查|修复|测试|设置|打通)\s*(?:本机|远程|服务器)?\s*(?<![\w.-])ssh(?![\w.-])\s*(?:访问|连接|登录|免密|密钥|服务|配置|通道|$)|(?<![\w.-])ssh(?![\w.-])\s*(?:连不上|无法连接|免密|密钥|公钥|私钥|登录失败|认证失败|权限拒绝|config\b)|(?<![\w.-])sshd(?![\w.-])/i, optOut: /ssh[- ]?server[- ]?setup/i, matchSkill: n => n === 'ssh-server-setup' },
+  { domain: 'library-docs', pattern: /\bcontext7\b|(?:查一下|查询|看看|查阅).{0,16}(?:(?:第三方|外部|官方|最新|库|框架|sdk)\s*(?:文档|api\s*文档|参考)|(?:react|next\.?js|vue|nuxt|svelte|vite|hono|express|prisma|drizzle|tailwind|zod|typescript|node\.?js|python|fastapi|django|rust|tokio|go)\b.{0,12}(?:文档|api|版本差异|迁移|升级))/i, exclude: /(?:咱们|我们|本|当前|这个)项目(?:里|中)?的|本地\s*(?:文档|readme)/i, optOut: /\bcontext7\b/i, matchSkill: n => n === 'context7-mcp' },
+  { domain: 'brainstorm-design', pattern: /(?:头脑风暴|brainstorm|先讨论.{0,6}方案|帮我规划.{0,8}(?:架构|设计方案))/i, optOut: /brainstorm|头脑风暴/i, matchSkill: n => n === 'brainstorming' },
   { domain: 'archify', pattern: /archify|架构图谱|代码架构图/i, matchSkill: n => n === 'archify' },
   { domain: 'wb-experts', pattern: /workbuddy.{0,8}专家|专家团|\bwb-[a-z]/i, matchSkill: n => n.startsWith('wb-') },
 ]
+// 低优先级通用工程技能：置于 boost-engineering 之后，避免抢占高风险并发/安全问题的 /boost 提示。
+const LATE_INTENT_RULES = [
+  { domain: 'code-review', pattern: /代码审查|code\s*review|审查(?:一下)?(?:这个)?\s*(?:pr|diff|代码|提交|改动)|红队(?:审查|审计|复核)/i, optOut: /code[- ]?review|代码审查|红队(?:审查|审计|复核)/i, matchSkill: n => n === 'code-review' },
+  { domain: 'systematic-debug', pattern: /(?:根因未明|反复(?:报错|失败)|排查.{0,8}(?:故障|崩溃|异常)|systematic[- ]debug)/i, optOut: /systematic[- ]?debug/i, matchSkill: n => n === 'systematic-debugging' },
+]
+const CI_PIPELINE_PATTERN = /\b(?:ci\/cd|ci|cd|github(?:\s+actions)?|gitlab|jenkins|circleci|buildkite|argo)\b.{0,16}(?:工作流|workflow|流水线|pipeline)|(?:部署|发布|构建|打包|测试|ci|cd)\s*(?:工作流|workflow|流水线|pipeline)/i
+const WORKFLOW_INTENT_PATTERN = /(?:编排|启动|运行|执行).{0,8}(?:多阶段|agent|智能体|任务)?\s*(?:工作流|workflow)|(?:多阶段|跨多模块|批量对多个).{0,12}(?:并行.{0,8}汇总|流水线|工作流)/i
+const RALPH_INTENT_PATTERN = /(?<![\w-])\/?ralph(?![\w-])|(?:持续|通宵|自主|独立)\s*(?:循环)?迭代直到.{0,10}(?:通过|完成|收敛)/i
+const CLAUSE_NEGATION = /(?:\b(?:do not|don['’]t|without|skip|no need to|avoid)\b|不要|不需要|无需|不用|先别|别再?|勿|禁止|跳过)/i
+const GLOBAL_SKILL_OPT_OUT = /(?:\b(?:do not|don['’]t|without|skip)\b|不要|不需要|无需|不用|先别|别|勿|禁止|跳过).{0,16}(?:加载|触发|使用|调用).{0,10}(?:技能|skill)|(?:技能|skill).{0,10}(?:不要|不需要|无需|不用|先别|别|勿|禁止)/i
+const INTENT_RESOLVED = /已(?:经)?(?:修复|解决|修好|恢复|排查完|审查完|调研完|处理完|搞定)|修好(?:了)?|已排除|\b(?:already (?:fixed|resolved|reviewed|done)|(?:fixed|resolved) already|was (?:fixed|resolved))\b/i
+const EXPLANATION_ONLY = /^(?:请\s*)?(?:帮我\s*)?(?:解释|说明|介绍|什么是|定义|科普|讲讲)|^(?:please\s+)?(?:explain|what (?:is|are)|define)\b/i
+
+function splitIntentClauses(text) {
+  return String(text ?? '').split(/[，,。！？；;!?\n]+/).map(c => c.trim()).filter(Boolean)
+}
+
+function matchesIntentRule(rule, text, clauses) {
+  if (EXPLANATION_ONLY.test(text.trim()) || GLOBAL_SKILL_OPT_OUT.test(text)) return false
+  if (clauses.some(c => CLAUSE_NEGATION.test(c) && (rule.pattern.test(c) || (rule.optOut?.test(c) ?? false)))) return false
+  const active = clauses.filter(c => !CLAUSE_NEGATION.test(c) && !INTENT_RESOLVED.test(c))
+  return active.some(c => rule.pattern.test(c) && !(rule.exclude?.test(c) ?? false))
+}
+
+function matchWorkflowTools(text, clauses) {
+  if (EXPLANATION_ONLY.test(text.trim())) return []
+  const wfOptOut = clauses.some(c => CLAUSE_NEGATION.test(c) && /(?:工作流|workflow|流水线)/i.test(c))
+  const ralphOptOut = clauses.some(c => CLAUSE_NEGATION.test(c) && /(?<![\w-])\/?ralph(?![\w-])|迭代循环/i.test(c))
+  const active = clauses.filter(c => !CLAUSE_NEGATION.test(c) && !INTENT_RESOLVED.test(c))
+  const tools = []
+  if (!wfOptOut && active.some(c => WORKFLOW_INTENT_PATTERN.test(c) && !CI_PIPELINE_PATTERN.test(c))) tools.push('workflow')
+  if (!ralphOptOut && active.some(c => RALPH_INTENT_PATTERN.test(c))) tools.push('ralph')
+  return tools
+}
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'skill-search'
@@ -681,7 +759,10 @@ export function apply(ctx, config = {}) {
       if (typeof ctx.tools?.setRoot !== 'function') return
       await prepareToolRegistry(ctx)
     })().catch(error => {
+      // 失败不缓存：下个请求重试，避免插件索引永久为空并持久化只含技能的残缺清单。
+      registryReady = null
       ctx.logger?.warn?.(`${name}: tool registry preparation failed: ${error?.message ?? error}`)
+      throw error
     })
     return registryReady
   }
@@ -778,11 +859,18 @@ export function apply(ctx, config = {}) {
       }
     }
 
+    const scopeKeyFor = (agent, signal) => {
+      const current = lookupFor(agent, signal)
+      return `${current.host ?? ''}\0${current.cwd ?? ''}`
+    }
+
     ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next) => {
       const decision = await next()
       if (decision?.kind === 'reject' || !agent?.session || signal?.aborted) return decision
       const session = agent.session
       const lookup = lookupFor(agent, signal)
+      const scopeKey = scopeKeyFor(agent, signal)
+      const scopeChanged = () => scopeKeyFor(agent, signal) !== scopeKey
       const added = []
       const pendingMessages = Array.isArray(decision.messages) ? decision.messages : []
       // Mirror `dsh-agent-instructions`: an empty step-1 decision is how the host
@@ -806,12 +894,14 @@ export function apply(ctx, config = {}) {
 
       // 1. Dynamic compact capability manifest (once per session + once after real compaction).
       // 旧版回执仅含摘要。首次恢复时核对一次当前清单，内容一致则静默重建基线。
-      const restoreLegacy = step === 1 && !isSubagent(agent) && mstate.manifestDigest !== null && !mstate.frozenSkillNames
+      const restoreLegacy = step === 1 && mstate.manifestDigest !== null && !mstate.frozenSkillNames
       if (injectCapabilityManifest && (effManifest.manifestDigest === null || restoreLegacy)
         && (capabilityManifestForSubagents || !isSubagent(agent))) {
         try {
           await ensureRegistry()
+          if (scopeChanged()) return decision
           const catalog = await getCatalog()
+          if (scopeChanged()) return decision
           // A timeout/fault in one provider is not evidence that its skills are
           // absent. Retry at the next request boundary instead of persisting a
           // partial, misleading once-per-session manifest.
@@ -822,7 +912,7 @@ export function apply(ctx, config = {}) {
           if (skillBlock) {
             sections.push([
               '### 本机可用技能（实时目录）',
-              '当任务命中下列任一技能场景时，**优先直接调用 `skill_load({"name":"<技能名>"})`** 加载专业工作流（无需先 `skill_search`）；用户显式 `/技能名` 会自动注入正文。',
+              '当任务命中下列任一技能场景时，**优先直接调用 `skill_load({"name":"<技能名>"})`** 加载专业工作流（无需先 `skill_search`）；用户显式 `/技能名` 仅对 user-invocable 技能自动注入正文，其余请用 `skill_load` 按名加载。',
               skillBlock,
             ].join('\n'))
           }
@@ -873,7 +963,9 @@ export function apply(ctx, config = {}) {
         //     upon durable `user/message` commit.
         try {
           await ensureRegistry()
+          if (scopeChanged()) return decision
           const catalog = await getCatalog()
+          if (scopeChanged()) return decision
           if (catalog.complete) {
             const currentSkills = new Set(catalog.skills.filter(s => allowsModel(s, true)).map(s => s.name))
             const currentGatewayUnits = summarizeGatewayUnits(collectGatewayToolNames(ctx, agent))
@@ -925,14 +1017,17 @@ export function apply(ctx, config = {}) {
       }
 
       // 2. Restore user `/skill-name` slash gesture injection (parity with dsh-tool-skill).
+      let explicitSkillInvoked = false
       if (restoreSlashGesture) {
         const gestured = invokedSkillNames(messages)
         for (const reqName of gestured) {
           try {
             const skill = await ctx.skills.get(reqName, lookup)
             signal?.throwIfAborted()
+            if (scopeChanged()) return decision
             if (!skill || !allowsUser(skill)) continue
             if (extractSkillBody(skill).length === 0) continue
+            explicitSkillInvoked = true
             const { skillName, text } = renderLoadedSkillText(skill, reqName)
             const digest = contentDigest(text)
             if (versions.get(skillName) === digest) continue
@@ -986,7 +1081,8 @@ export function apply(ctx, config = {}) {
 
       // 3. Zero-resident-cost skill intent nudge for high-precision human prompts.
       let pendingNudge
-      if (skillIntentNudge && Array.isArray(messages) && messages.length > 0) {
+      const hasInjectedSkillThisStep = explicitSkillInvoked || added.some(m => m?.source?.kind === 'skill-invocation')
+      if (skillIntentNudge && !isSubagent(agent) && !hasInjectedSkillThisStep && Array.isArray(messages) && messages.length > 0) {
         const userRequests = []
         for (const msg of messages) {
           if (msg?.source?.kind !== 'user' || !Array.isArray(msg.content)) continue
@@ -994,21 +1090,29 @@ export function apply(ctx, config = {}) {
             .map(block => block.text).join('\n')
           if (text.length > 0) userRequests.push(text)
         }
-        const combined = userRequests.join('\n')
         const latestRequest = userRequests.at(-1) ?? ''
-        if (combined.length > 0) {
+        if (latestRequest.length > 0) {
           try {
-            const matchedRules = INTENT_RULES.filter(r => !effManifest.nudgedDomains.has(r.domain) && r.pattern.test(combined))
-            if (!effManifest.nudgedDomains.has('boost-engineering') && matchesBoostRequest(latestRequest)) {
-              matchedRules.push({ domain: 'boost-engineering', matchSkill: n => n === 'boost' })
+            const clauses = splitIntentClauses(latestRequest)
+            const matchedRules = INTENT_RULES.filter(r => !effManifest.nudgedDomains.has(r.domain) && matchesIntentRule(r, latestRequest, clauses))
+            if (!effManifest.nudgedDomains.has('boost-engineering') && !GLOBAL_SKILL_OPT_OUT.test(latestRequest) && matchesBoostRequest(latestRequest)) {
+              matchedRules.push({ domain: 'boost-engineering', subsumesLower: true, matchSkill: n => n === 'boost' })
             }
-            if (matchedRules.length > 0) {
-              const { skills: allSkills } = await getCatalog()
-              const usableNames = allSkills.filter(s => allowsModel(s, true)).map(s => s.name)
+            for (const r of LATE_INTENT_RULES) {
+              if (!effManifest.nudgedDomains.has(r.domain) && matchesIntentRule(r, latestRequest, clauses)) matchedRules.push(r)
+            }
+            if (matchedRules.length > 0 && !scopeChanged()) {
+              const { skills: allSkills, complete } = await getCatalog()
+              if (scopeChanged()) return decision
+              // 目录不完整时不要基于部分结果宣称已安装技能或诱导加载。
+              const usableNames = complete ? allSkills.filter(s => allowsModel(s, true)).map(s => s.name) : []
               for (const rule of matchedRules) {
                 const candidates = usableNames.filter(n => rule.matchSkill(n))
                 if (candidates.length === 0) continue
-                if (candidates.some(n => versions.has(n))) continue
+                if (candidates.some(n => versions.has(n))) {
+                  if (rule.subsumesLower) break
+                  continue
+                }
                 const shown = candidates.slice(0, 3)
                 const primary = shown[0]
                 pendingNudge = {
@@ -1018,7 +1122,7 @@ export function apply(ctx, config = {}) {
                     role: 'user',
                     content: [{
                       type: 'text',
-                      text: `技能匹配提示：当前请求命中已安装技能 ${shown.map(n => `\`${n}\``).join('、')}，建议直接调用 skill_load({"name":"${primary}"}) 加载专用流程。`,
+                      text: `技能匹配提示：当前请求命中已安装技能 ${shown.map(n => `\`${n}\``).join('、')}；如未明确跳过，请在本步直接调用 skill_load({"name":"${primary}"})（可与只读探测同轮并行）加载专用流程。`,
                     }],
                     source: {
                       kind: NUDGE_KIND,
@@ -1029,6 +1133,34 @@ export function apply(ctx, config = {}) {
                   },
                 }
                 break // At most one nudge per step to keep prompt minimal.
+              }
+            }
+            const wantedWfTools = !pendingNudge && !effManifest.nudgedDomains.has('workflow-orchestration')
+              ? matchWorkflowTools(latestRequest, clauses)
+              : []
+            if (wantedWfTools.length > 0 && !scopeChanged()) {
+              await ensureRegistry()
+              if (scopeChanged()) return decision
+              const gatewaySet = new Set(collectGatewayToolNames(ctx, agent))
+              const wfTools = wantedWfTools.filter(t => gatewaySet.has(t))
+              if (wfTools.length > 0) {
+                pendingNudge = {
+                  domain: 'workflow-orchestration',
+                  notice: {
+                    id: `lean-skill-nudge-workflow-${randomUUID()}`,
+                    role: 'user',
+                    content: [{
+                      type: 'text',
+                      text: `工作流能力提示：当前任务适合多阶段编排或自主迭代，已挂载 ${wfTools.map(t => `\`${t}\``).join('、')}；请直接调用 tool_gateway({"action":"describe","names":${JSON.stringify(wfTools)}}) 查看参数并编排执行（机械多文件扇出优先用单次 \`run_code\`）。`,
+                    }],
+                    source: {
+                      kind: NUDGE_KIND,
+                      form: 'notice',
+                      summary: '工作流能力提示（workflow-orchestration）',
+                      domain: 'workflow-orchestration',
+                    },
+                  },
+                }
               }
             }
           } catch (error) {

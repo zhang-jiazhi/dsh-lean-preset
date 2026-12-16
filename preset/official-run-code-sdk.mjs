@@ -41,7 +41,7 @@ export function renderLeanProgramSdk(renderToolsSdk, bindings, format) {
     return {
       name, parameters: projected, output: typeShape(output, hasNativeSchema),
       description: [hasNativeSchema ? undefined : description, ...limits,
-        name === 'bash' && hasNativeSchema ? 'For one command with no processing, call native bash directly.' : undefined,
+        name === 'bash' && hasNativeSchema ? 'For one build, test, Git or CLI command without processing, call native bash directly.' : undefined,
         Object.hasOwn(NOTES, name) ? NOTES[name] : undefined]
         .filter(Boolean).join(' '),
     }

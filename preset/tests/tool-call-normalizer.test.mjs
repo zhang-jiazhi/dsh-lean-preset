@@ -603,3 +603,31 @@ test('20261206-alpha4-opt: job_output coerces numeric string timeout_ms and caps
     { job_id: 'j3', wait: true, timeout_ms: 'abc' },
   )
 })
+
+test('20261215-opt1: read normalizes start_line/end_line (and camelCase) into offset/limit while leaving invalid ranges untouched', () => {
+  assert.deepEqual(
+    normalizeToolArguments('read', { file_path: 'a.mjs', start_line: 150, end_line: 205 }),
+    { file_path: 'a.mjs', offset: 150, limit: 56 },
+  )
+  assert.deepEqual(
+    normalizeToolArguments('read', { file_path: 'a.mjs', offset: 10, end_line: 29 }),
+    { file_path: 'a.mjs', offset: 10, limit: 20 },
+  )
+  assert.deepEqual(
+    normalizeToolArguments('read', { file_path: 'a.mjs', startLine: 5, endLine: 14 }),
+    { file_path: 'a.mjs', offset: 5, limit: 10 },
+  )
+  assert.deepEqual(
+    normalizeToolArguments('read', { file_path: 'a.mjs', end_line: 40 }),
+    { file_path: 'a.mjs', offset: 1, limit: 40 },
+  )
+  assert.deepEqual(
+    normalizeToolArguments('read', { file_path: 'a.mjs', start_line: 50 }),
+    { file_path: 'a.mjs', offset: 50 },
+  )
+  // Reversed or invalid ranges are left untouched for explicit host validation.
+  assert.deepEqual(
+    normalizeToolArguments('read', { file_path: 'a.mjs', start_line: 200, end_line: 100 }),
+    { file_path: 'a.mjs', start_line: 200, end_line: 100 },
+  )
+})

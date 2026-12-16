@@ -14,11 +14,11 @@ const resolvePluginUrl = (...segments) => ['../../../local-plugins/', '../../plu
 const batchUrl = resolvePluginUrl('dsh-lean-batch', 'lib/index.js')
 assert.ok(batchUrl, 'dsh-lean-batch must be reachable from either layout')
 const { apply: applyBatch } = await import(batchUrl.href)
-import { apply as applyGateway } from '../tool-gateway-entry-20261214-redteam3.mjs'
+import { apply as applyGateway } from '../tool-gateway-entry-20261215-redteam4.mjs'
 import { markGatewayEligible } from '../gateway-policy.mjs?release=20261106-fixes'
-import { apply as applyNormalizer } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
-import { apply as applyLedger, OPEN_TODOS_OPEN } from '../compaction-file-ledger-entry-20261214-redteam3.mjs'
-import { apply as applyRules } from '../rules-hybrid-entry-20261214-redteam3.mjs'
+import { apply as applyNormalizer } from '../tool-call-normalizer-entry-20261216-opt13.mjs'
+import { apply as applyLedger, OPEN_TODOS_OPEN } from '../compaction-file-ledger-entry-20261216-opt13.mjs'
+import { apply as applyRules } from '../rules-hybrid-entry-20261215-redteam4.mjs'
 import { apply as applyCompactionThreshold } from '../compaction-absolute-threshold-entry-20261214-redteam3.mjs'
 import { arbitrateStepNotice } from '../notice-bus.mjs'
 

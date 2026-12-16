@@ -16,11 +16,11 @@ import {
   RECENT_COMMANDS_OPEN,
   USER_REQ_CLOSE,
   USER_REQ_OPEN,
-} from '../compaction-file-ledger-entry-20261214-redteam3.mjs'
-import { apply as applyFocusGuard } from '../focus-drift-guard-entry-20261214-redteam3.mjs'
+} from '../compaction-file-ledger-entry-20261216-opt13.mjs'
+import { apply as applyFocusGuard } from '../focus-drift-guard-entry-20261216-opt13.mjs'
 import { renderDynamicPluginIndex } from '../skill-search.mjs'
-import { capEffortLevel, isReadOnlySubagentTask } from '../subagent-model-router-entry-20261213-redteam2.mjs'
-import { apply as applyNormalizer, formatInvalidToolArgsNotice } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
+import { capEffortLevel, isReadOnlySubagentTask } from '../subagent-model-router-entry-20261215-redteam4.mjs'
+import { apply as applyNormalizer, formatInvalidToolArgsNotice } from '../tool-call-normalizer-entry-20261216-opt13.mjs'
 import { loadEntryYaml } from './entry-schema.mjs'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
@@ -247,13 +247,13 @@ test('redteam lean.patch.yml 20261208-focus wiring & resident grep/glob alignmen
   }
 
   const focus = plugins.find(r => r.id === 'focus-drift-guard')
-  assert.equal(focus.name, '@local/dsh-agent-preset-lean/focus-drift-guard-entry-20261214-redteam3.mjs')
+  assert.equal(focus.name, '@local/dsh-agent-preset-lean/focus-drift-guard-entry-20261216-opt13.mjs')
   assert.equal(focus.config.overthinkChars, 3000)
   assert.equal(focus.config.goalAnchorInterval, 20)
   assert.equal(focus.config.maxPerTurn, 3)
 
   const router = plugins.find(r => r.id === 'subagent-model-router')
-  assert.equal(router.name, '@local/dsh-agent-preset-lean/subagent-model-router-entry-20261213-redteam2.mjs')
+  assert.equal(router.name, '@local/dsh-agent-preset-lean/subagent-model-router-entry-20261215-redteam4.mjs')
   assert.equal(router.config.readonlyReasoningEffort, 'medium')
 
   const todoAnchor = plugins.find(r => r.id === 'todo-anchor')
@@ -263,7 +263,7 @@ test('redteam lean.patch.yml 20261208-focus wiring & resident grep/glob alignmen
   assert.equal(todoAnchor.config.closeoutGate, true)
 
   const ledger = plugins.find(r => r.id === 'compaction-file-ledger')
-  assert.equal(ledger.name, '@local/dsh-agent-preset-lean/compaction-file-ledger-entry-20261214-redteam3.mjs')
+  assert.equal(ledger.name, '@local/dsh-agent-preset-lean/compaction-file-ledger-entry-20261216-opt13.mjs')
   assert.equal(ledger.config.maxChars, 4800)
 
   // R4: dead observation-contract row removed & lean.patch.yml stays lean (< 450 lines)
@@ -588,4 +588,86 @@ test('skill-search DEFAULT_RESIDENT_TOOLS excludes resident grep/glob/multi_edit
   assert.match(rendered, /`rule_load`/)
   assert.match(rendered, /`skill_search`/)
   assert.doesNotMatch(rendered, /`grep`|`glob`|`multi_edit`|`ssh`/)
+})
+
+test('focus-drift-guard catches mixed single-tool drip-feeding (bash -> multi_edit -> todo_write) and exempts standalone run_code', async () => {
+  const listeners = new Map()
+  applyFocusGuard({ on: (ev, fn) => listeners.set(ev, fn) }, {
+    serialMicroSteps: 4,
+    serialSingleCallSteps: 5,
+    serialMicroCap: 2,
+    cooldownSteps: 1,
+    maxPerTurn: 3,
+  })
+  const emit = (session, event) => listeners.get('session/event')(session, event)
+  const preStep = (agent, step) => listeners.get('agent/pre-step')(
+    { agent, step },
+    async () => ({ kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: 'tick' }] }] }),
+  )
+  const session = { header: { origin: 'user', delegationDepth: 0 }, isOwnSeq: () => true, ownEvents: () => [] }
+  const agent = { session }
+  let seq = 1
+  emit(session, { seq: seq++, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix 10 files' }] } })
+
+  // Mixed 1-call-per-step drip-feed (multi_edit & todo_write would reset read-only streak, but NOT serialSingleStreak)
+  const drip = [
+    { name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) },
+    { name: 'multi_edit', arguments: '{}' },
+    { name: 'todo_write', arguments: '{}' },
+    { name: 'read', arguments: JSON.stringify({ file_path: '/a.mjs' }) },
+    { name: 'multi_edit', arguments: '{}' },
+  ]
+  for (const tc of drip) {
+    emit(session, { seq: seq++, type: 'assistant/message', data: { content: [{ type: 'tool-call', ...tc }] } })
+  }
+  const d1 = await preStep(agent, 6)
+  assert.equal(d1.messages.length, 2, 'mixed 5-step single-tool drip-feed must trigger parallel-batching notice')
+  assert.match(d1.messages[1].content[0].text, /5 consecutive single-tool steps/)
+  emit(session, { seq: seq++, type: 'user/message', data: d1.messages[1] })
+
+  // Standalone run_code calls must NOT count as drip-feeding
+  for (let i = 0; i < 6; i += 1) {
+    emit(session, { seq: seq++, type: 'assistant/message', data: { content: [{ type: 'tool-call', name: 'run_code', arguments: '{}' }] } })
+  }
+  assert.equal((await preStep(agent, 13)).messages.length, 1, 'run_code is standalone-exempt and must not trigger drip-feed')
+})
+
+test('20261215-opt2: focus-drift-guard catches consecutive extreme reasoning (>9000 chars) even on multi-call steps without false-firing on normal 4k parallel planning', async () => {
+  const listeners = new Map()
+  applyFocusGuard({ on: (ev, fn) => listeners.set(ev, fn) }, {
+    overthinkChars: 3000,
+    overthinkStreak: 2,
+    cooldownSteps: 1,
+    maxPerTurn: 3,
+  })
+  const emit = (session, event) => listeners.get('session/event')(session, event)
+  const preStep = (agent, step) => listeners.get('agent/pre-step')(
+    { agent, step },
+    async () => ({ kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: 'tick' }] }] }),
+  )
+  const session = { header: { origin: 'user', delegationDepth: 0 }, isOwnSeq: () => true, ownEvents: () => [] }
+  const agent = { session }
+  let seq = 1
+  emit(session, { seq: seq++, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Audit Hono' }] } })
+
+  // Two parallel steps with moderate 4000-char reasoning must NOT trigger overthink-breaker.
+  for (let i = 0; i < 2; i += 1) {
+    emit(session, {
+      seq: seq++, type: 'assistant/message',
+      data: { content: [{ type: 'reasoning', text: 'a'.repeat(4000) }, { type: 'tool-call', name: 'read', arguments: '{}' }, { type: 'tool-call', name: 'grep', arguments: '{}' }] },
+    })
+  }
+  assert.equal((await preStep(agent, 3)).messages.length, 1, 'normal 4k parallel planning must not false-trigger')
+
+  // Two consecutive steps with extreme >=9000-char reasoning MUST trigger overthink-breaker even with 2+ calls.
+  for (let i = 0; i < 2; i += 1) {
+    emit(session, {
+      seq: seq++, type: 'assistant/message',
+      data: { content: [{ type: 'reasoning', text: 'b'.repeat(9500) }, { type: 'tool-call', name: 'read', arguments: '{}' }, { type: 'tool-call', name: 'read', arguments: '{}' }] },
+    })
+  }
+  const d = await preStep(agent, 5)
+  assert.equal(d.messages.length, 2, 'consecutive >=9000-char reasoning must trigger overthink-breaker')
+  assert.match(d.messages[1].content[0].text, /trigger="overthink-breaker"/)
+  assert.match(d.messages[1].content[0].text, />9000-char reasoning/)
 })

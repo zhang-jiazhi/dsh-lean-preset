@@ -24,48 +24,52 @@
 
           # 必须排在第一位（无 inject）：拦截 host 上下文源，固定常驻工具集，给只读 bash 挂接 isConcurrencySafe。
           - id: tool-bootstrap
-            name: '@local/dsh-agent-preset-lean/tool-bootstrap-entry-20261214-redteam3.mjs'
+            name: '@local/dsh-agent-preset-lean/tool-bootstrap-entry-20261216-opt13.mjs'
             config:
-              bootstrapTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, subagent, ask_user_question, tool_gateway, exit_plan_mode, skill_load, send_message, web_fetch, run_code]
+              bootstrapTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, subagent, ask_user_question, tool_gateway, exit_plan_mode, skill_load, send_message, web_search, tavily_search, web_fetch, run_code]
               startPromoted: true
               promoteOn: either
               suppressedContextSources: [agent-instructions, skill-catalog]
               alwaysSuppressContextSources: true
               executionDiscipline: |-
-                Execution discipline:
-                - Native first. Use `glob` to locate files, `grep` for content, `read` for line ranges and Bash for builds, tests or exact shell semantics. Confirm the repo root before Git commands. Parallelize independent reads. At top level, offload >5-file scans to a read-only `subagent` when available and permitted.
-                - Use `run_code` for computation, data-dependent calls or reducing large results. It runs alone in its top-level batch. Keep programs short. Check all ranges and matches before writes. Await small read batches (default ≤10). Use declared tools for I/O and `inspect` only needed results.
-                - For hidden results use `tool_gateway` or `tools.tool_gateway` inside programs. Group independent reads in one `calls[]` with `parallel:true` (≤4 concurrent). Don't fan out gateway calls.
-                - Await writes in order. Check outcomes before dependent work. Batches aren't atomic. Investigate unknown outcomes before retrying.
-                - Prefer `edit` for one change, `multi_edit` for several in one file, `apply_patch` across files. Fix mismatches and syntax errors promptly. Combine relevant tests and lint, reuse valid evidence and report concisely.
+                Execution discipline (MANDATORY):
+                - Files: known path `read` (offset/limit for ranges), text `grep`, paths `glob`. Never inspect files with Bash, including `cd` + `cat`/`sed`/`nl`/`rg`/`find`/`ls`.
+                - Send known independent calls in ONE step (≤8 native reads/searches or distinct-file edits). Probe unknowns once or twice, then batch. Sequence dependencies. Pair `todo_write` with work.
+                - Use `run_code` for computation, filtering, loops, dependent probes or >8 mechanical reads. For plain results call native tools directly. No inline Bash node/python scripts. Per chunk of 16–32: `const rows = await Promise.all(paths.map(file_path => tools.read({file_path}))); inspect(rows.map(r => r.totalLines))`. Summaries only, <128 calls total.
+                - `bash` for builds, tests, Git and real CLI. Batch independent read-only CLI/network probes.
+                - `tool_gateway` for hidden tools. Group independent reads in `calls[]` (`parallel:true`, ≤4 concurrent).
+                - Broad semantic review: read-only `subagent` (≤4). Keep mechanical reads local.
+                - Use `multi_edit` per file or `apply_patch` across files. Check outcomes. Retry only failed work. Combine relevant tests and lint. Stop once verified.
               includeSubagents: false
               bootstrapPersona: !!js process.env.DSH_PERSONA_PREFIX ?? 'You are a helpful software engineer assistant.'
               guardWorkspaceWrites: false
               keptSections: ['tool:apply_patch', 'tool:subagent', 'tool:subagent_fork', 'tools:lean-sdk']
-              residentTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, subagent, ask_user_question, tool_gateway, exit_plan_mode, skill_load, send_message, web_fetch, run_code]
-              compactionTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, subagent, ask_user_question, tool_gateway, exit_plan_mode, skill_load, send_message, web_fetch, run_code]
-              subagentResidentTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, tool_gateway, skill_load, send_message, web_fetch, run_code]
-              subagentCompactionTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, tool_gateway, skill_load, send_message, web_fetch, run_code]
+              residentTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, subagent, ask_user_question, tool_gateway, exit_plan_mode, skill_load, send_message, web_search, tavily_search, web_fetch, run_code]
+              compactionTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, subagent, ask_user_question, tool_gateway, exit_plan_mode, skill_load, send_message, web_search, tavily_search, web_fetch, run_code]
+              subagentResidentTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, tool_gateway, skill_load, send_message, web_search, tavily_search, web_fetch, run_code]
+              subagentCompactionTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, tool_gateway, skill_load, send_message, web_search, tavily_search, web_fetch, run_code]
               # 保留新版宿主提供的执行位置与授权提示；其余运行时上下文仍按需过滤。
               keptContextSources: ['working-directory:current', 'tool-exec-host:current', 'subagent:delegation', 'approval:policy', 'sandbox:policy']
 
           # 只嵌入官方程序入口，不接管 LEAN 的工具根；长尾仍经原有网关政策准入。
           - id: official-run-code
-            name: '@local/dsh-agent-preset-lean/official-run-code-entry-20261213-redteam2.mjs'
+            name: '@local/dsh-agent-preset-lean/official-run-code-entry-20261216-redteam5.mjs'
             config:
-              bindingTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, tool_gateway, web_fetch]
+              bindingTools: [bash, ssh, read, grep, glob, write, edit, multi_edit, apply_patch, todo_write, read_image, subagent, skill_load, ask_user_question, exit_plan_mode, send_message, tool_gateway, web_search, tavily_search, web_fetch]
 
           # 网关查询可并行，实际派发独占外层，批内由宿主按目标分类并发。
           - id: tool-gateway
-            name: '@local/dsh-agent-preset-lean/tool-gateway-entry-20261214-redteam3.mjs'
+            name: '@local/dsh-agent-preset-lean/tool-gateway-entry-20261215-redteam4.mjs'
 
           # 统一执行管道：参数归一化 + 规则硬守卫 + 入口端有界输出截断落盘 + 浏览器紧凑观测投影 + edit 失配上下文 + 写后语法快检 + 安全重复 read 折叠 + INVALID_TOOL_ARGUMENTS 有界自愈。
           - id: tool-call-normalizer
-            name: '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261214-redteam3.mjs'
+            name: '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261216-opt13.mjs'
             config:
               guardPipefailHead: true
               guardUnrequestedGitWrite: true
               guideNativeBashInspection: true
+              enforceNativeInspection: true
+              routeNativeReads: true
               postWriteSyntaxCheck: true
               dedupeRecentReads: true
               compactBrowserSnapshots: true
@@ -73,6 +77,7 @@
               maxBashInlineBytes: 12288
               maxWebFetchInlineBytes: 16384
               maxMcpInlineBytes: 16384
+              maxRunCodeInlineBytes: 24576
 
           # 流式推理/正文死循环熔断器（仅限本预设 Agent 请求作用域 + 实时切断复读流 + 有界自愈，MIT 移植自 MiniMax Code）。
           - id: reply-loop-guard
@@ -82,11 +87,12 @@
 
           # 运行期防发散熔断器与定期目标回锚（接入 R1 notice-bus 单步仲裁）。
           - id: focus-drift-guard
-            name: '@local/dsh-agent-preset-lean/focus-drift-guard-entry-20261214-redteam3.mjs'
+            name: '@local/dsh-agent-preset-lean/focus-drift-guard-entry-20261216-opt13.mjs'
             config:
               overthinkChars: 3000
               overthinkStreak: 2
-              serialMicroSteps: 4
+              serialMicroSteps: 3
+              serialMicroCap: 1
               goalAnchorInterval: 20
               cooldownSteps: 6
               maxPerTurn: 3
@@ -95,24 +101,19 @@
           - id: team-todo-progress
             name: '@local/dsh-agent-preset-lean/team-todo-progress-entry-20261213-v030.mjs'
 
-          # 子代理多模型优先级路由、流中断故障切换与只读探索子代理分级推理（readonlyReasoningEffort: medium）。
+          # 子代理默认继承父模型与父推理档位，不再写死第三方 relay；
+          # 如需自定义优先级，写到本机 ~/.dsh/subagent-routing.json（preset 不内嵌个人路由）。
           - id: subagent-model-router
-            name: '@local/dsh-agent-preset-lean/subagent-model-router-entry-20261213-redteam2.mjs'
+            name: '@local/dsh-agent-preset-lean/subagent-model-router-entry-20261215-redteam4.mjs'
             config:
               routeFork: true
               policyFile: ~/.dsh/subagent-routing.json
-              overrideDefaultPriority: true
-              priorityOrder:
-                - 'mistral-vibe/deepseek-v4.1-flash@high'
-                - 'workbuddy-relay/cn:deepseek-v4.1-flash@high'
-              modelReasoningEfforts:
-                'mistral-vibe/deepseek-v4.1-flash': high
-                'workbuddy-relay/cn:deepseek-v4.1-flash': high
-              defaultReasoningEffort: high
+              overrideDefaultPriority: false
+              defaultReasoningEffort: inherit
               readonlyReasoningEffort: medium
-              applyReasoningEffortToExplicit: true
+              applyReasoningEffortToExplicit: false
               failoverExplicitRoute: false
-              fallbackToParentOnPreflightExhausted: false
+              fallbackToParentOnPreflightExhausted: true
               maxFailoversPerChild: 6
               rateLimitCooldownMs: 45000
               quotaCooldownMs: 300000
@@ -164,7 +165,7 @@
 
           # 远端整段脚本执行（脚本走 stdin，绕过层层引号解析）。
           - id: tool-ssh
-            name: '@local/dsh-agent-preset-lean/ssh-remote-entry-20261213-redteam2.mjs'
+            name: '@local/dsh-agent-preset-lean/ssh-remote-entry-20261215-redteam4.mjs'
             config:
               timeoutMs: 300000
               maxOutputBytes: 4194304
@@ -209,12 +210,12 @@
           # ── filesystem ──────────────────────────────────────────────────────────────
 
           - id: tool-fs
-            name: '@local/dsh-agent-preset-lean/tool-fs-context-entry-20261213-redteam2.mjs'
+            name: '@local/dsh-agent-preset-lean/tool-fs-context-entry-20261214-fix4.mjs'
             config:
               applyPatch: true
 
           - id: tool-multi-edit
-            name: '@local/dsh-agent-preset-lean/multi-edit-entry-20261214-redteam3.mjs'
+            name: '@local/dsh-agent-preset-lean/multi-edit-entry-20261214-fix4.mjs'
 
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
@@ -244,7 +245,7 @@
             disabled: true
 
           - id: skill-search
-            name: '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261214-redteam3.mjs'
+            name: '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261216-routing.mjs'
             config:
               injectCapabilityManifest: true
               restoreSlashGesture: true
@@ -252,7 +253,7 @@
               usageStorePath: '~/.dsh/state/lean-skill-usage.json'
 
           - id: rule-search
-            name: '@local/dsh-agent-preset-lean/rules-hybrid-entry-20261214-redteam3.mjs'
+            name: '@local/dsh-agent-preset-lean/rules-hybrid-entry-20261215-redteam4.mjs'
             config:
               mode: full
               mandatoryFraming: true
@@ -304,14 +305,9 @@
                   headroomTokens: 65536
                   maxTokens: 65536
                   retainRatio: 0.16
-                  modelPolicies:
-                    - provider: agentrouter-responses
-                      model: gpt-6-astra
-                      summarizationProvider: workbuddy-relay
-                      summarizationModel: "cn:deepseek-v4.1-flash"
 
               - id: compaction-refill-guard
-                name: '@local/dsh-agent-preset-lean/compaction-refill-guard-entry-20261214-redteam3.mjs'
+                name: '@local/dsh-agent-preset-lean/compaction-refill-guard-entry-20261214-fix4.mjs'
 
               - id: compaction-absolute-threshold
                 name: '@local/dsh-agent-preset-lean/compaction-absolute-threshold-entry-20261214-redteam3.mjs'
@@ -321,7 +317,7 @@
                   minWindowTokens: 250000
 
               - id: todo-anchor
-                name: '@local/dsh-agent-preset-lean/todo-anchor-entry-20261214-redteam3.mjs'
+                name: '@local/dsh-agent-preset-lean/todo-anchor-entry-20261216-opt13.mjs'
                 config:
                   staleSteps: 18
                   subagentStaleSteps: 30
@@ -333,7 +329,7 @@
                   closeoutGate: true
 
               - id: compaction-file-ledger
-                name: '@local/dsh-agent-preset-lean/compaction-file-ledger-entry-20261214-redteam3.mjs'
+                name: '@local/dsh-agent-preset-lean/compaction-file-ledger-entry-20261216-opt13.mjs'
                 config:
                   maxFiles: 40
                   maxChars: 4800
@@ -380,9 +376,10 @@
                   maxDepth: 10
 
               - id: subagent-settlement-guard
-                name: '@local/dsh-agent-preset-lean/subagent-settlement-guard-entry-20261214-redteam3.mjs'
+                name: '@local/dsh-agent-preset-lean/subagent-settlement-guard-entry-20261216-redteam5.mjs'
                 config:
-                  maxNudgesPerTurn: 2
+                  maxNudgesPerTurn: 1
+                  requireActionOnStop: true
                   coldReconcile: true
 
               - id: tool-subagent-codex
@@ -428,7 +425,7 @@
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
-              search: false
+              search: true
               fetch: true
               fetchTimeoutMs: 60000
 

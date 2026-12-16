@@ -214,6 +214,11 @@ test('boost-persist: explicit /boost turn-stopping gate nudges once when multi-s
     emit('user/message', { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: userText }] }, { surfaceOp: 'append' })
     for (const [idx, call] of toolCalls.entries()) {
       emit('tool/call', { callId: `c${idx}`, name: call.name, arguments: JSON.stringify(call.args ?? {}) })
+      if (call.childId) emit('subagent/catalog', { childId: call.childId, mode: 'continuable', name: 'worker' })
+      emit('tool/result', {
+        message: { role: 'tool', toolCallId: `c${idx}`, isError: call.failed === true, content: [] },
+        ...(call.statuses ? { meta: { gatewayCalls: call.statuses } } : {}),
+      }, { surfaceOp: 'append' })
     }
     await hooks.get('agent/turn-stopping')({ agent: target, turn: 1, signal: new AbortController().signal })
     // Second stop-check in the same turn must NEVER fire again (anti-loop).
@@ -244,6 +249,18 @@ test('boost-persist: explicit /boost turn-stopping gate nudges once when multi-s
       { name: 'tool_gateway', args: { action: 'call', name: 'workflow', input: {} } },
     ],
   })).length, 0)
+
+  const review = call => makeRun({ userText: '/boost 检查工具选择', toolCalls: [
+    { name: 'read' }, { name: 'grep' }, { name: 'glob' }, call,
+  ] })
+  assert.equal((await review({ name: 'subagent', failed: true })).length, 1, '委派失败时仍需复核')
+  assert.equal((await review({ name: 'run_code', childId: 'nested-worker' })).length, 0, '程序内已成功创建子代理')
+  const calls = [{ name: 'workflow' }, { name: 'memory_search' }]
+  for (const status of ['ok', 'error']) {
+    const statuses = [{ name: 'workflow', index: 0, status }, { name: 'memory_search', index: 1, status: 'ok' }]
+    const result = await review({ name: 'tool_gateway', args: { action: 'call', calls }, statuses })
+    assert.equal(result.length, status === 'ok' ? 0 : 1, '网关委派按分项回执判断')
+  }
 
   // Negative 3: user explicitly forbade delegation => 0 nudges
   assert.equal((await makeRun({

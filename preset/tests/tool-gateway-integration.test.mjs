@@ -141,6 +141,39 @@ test('gateway preserves image content through the real executor', async () => {
   assert.deepEqual(result.content, [{ type: 'image', attachment: { attachmentId: 'img-1', mediaType: 'image/png', width: 1, height: 1 } }])
 })
 
+test('gateway compacts each browser snapshot without changing sibling text or image content', async t => {
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await mountToolsTestDependencies(ctx)
+  normalize(ctx, { compactBrowserSnapshots: true })
+  const name = 'mcp__playwright-persist__browser_snapshot'
+  const rows = Array.from({ length: 45 }, (_, i) => `  - generic [ref=e${i}a]:\n    - link "Link ${i}" [ref=e${i}l] [cursor=pointer]:\n      - /url: /users/${i}`)
+  const raw = ['### Page state', '```yaml', '- document [ref=e0]:', ...rows, '```'].join('\n')
+  const image = { type: 'image', attachment: { attachmentId: 'img-snapshot', mediaType: 'image/png', width: 1, height: 1 } }
+  for (const tool of [name, 'hidden_plain']) {
+    ctx.tools.register({
+      name: tool, description: 'Snapshot probe', parameters: { type: 'object', properties: {} },
+      output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }, image] },
+      execute: async () => raw,
+    })
+    markGatewayEligible(toolView(ctx.tools).visible.get(tool))
+  }
+  const { apply } = await import('../tool-gateway.mjs')
+  await apply({ tools: ctx.tools })
+  for (const parallel of [false, true]) {
+    const args = { action: 'call', parallel, calls: [{ name }, { name: 'hidden_plain' }] }
+    const logged = await ctx.tools.execute({ calls: [{ id: 'snapshot-' + parallel, name: 'tool_gateway', arguments: JSON.stringify(args) }], signal: new AbortController().signal })
+    const result = logged.results[0].result
+    assert.equal(result.isError, false, result.error?.message)
+    const blocks = result.content.filter(b => b.type === 'text' && b.text.includes('### Page state'))
+    assert.equal(blocks.length, 2)
+    assert.match(blocks[0].text, /href=\/users\/44/)
+    assert.doesNotMatch(blocks[0].text, /cursor=pointer/)
+    assert.equal(blocks[1].text, raw)
+    assert.deepEqual(result.content.filter(b => b.type === 'image'), [image, image])
+  }
+})
+
 test('a batch keeps image content and reports partial failure', async () => {
   const ctx = new Context()
   await mountToolsTestDependencies(ctx)

@@ -339,6 +339,42 @@ test('loadRecords groups by session, sorts by seq and counts bad lines', () => {
   assert.equal(state.bySession.get('s2').length, 1)
 })
 
+test('区分搭载提醒、同批纠偏后续请求和收尾续跑，缓存按模型步归因', () => {
+  const notice = (seq, id, kind) => ({ type: 'user/message', seq, data: { id, source: { kind, form: 'notice' } } })
+  const todo = status => ({ type: 'todo/write', data: { todos: [{ content: 'fixture', status }] } })
+  const end = kind => ({ type: 'turn/end', data: { reason: { kind } } })
+  const guard = seq => notice(seq, 'lean-subagent-guard-stop-1-' + seq, 'plugin:lean-subagent-settlement-guard')
+  const events = [session('fixture', 'lean'), { type: 'turn/start' }, todo('in_progress'),
+    stepStart(2, 1, 1), notice(3, 'lean-focus-serial-micro-1-1', 'plugin:lean-focus-drift-guard'), assistant(4),
+    toolCall(5, 'a', 'bash'), toolCall(6, 'b', 'bash'),
+    toolResult(7, 'a', 'Error: Native file inspection: use read. No Bash command ran.', true),
+    toolResult(8, 'b', 'Error: Native file inspection: use read. No Bash command ran.', true),
+    stepStart(9, 1, 2), assistant(10), toolCall(11, 'c', 'bash'), toolResult(12, 'c', '[LEAN native read]\ncontent'),
+    stepStart(13, 1, 3), assistant(14), stepStart(15, 1, 4), guard(16), guard(17), assistant(18),
+    todo('completed'), end('completed'), { type: 'turn/start' }, todo('pending'),
+    stepStart(20, 2, 1), assistant(21), stepStart(22, 2, 2), guard(23),
+    notice(24, 'worker', 'agent-message'), assistant(25), end('error'),
+    { type: 'turn/start' }, stepStart(26, 3, 1), guard(27), assistant(28), end('completed'),
+  ]
+  const records = [4, 10, 14, 18, 21, 25, 28].map(seq => ({ seq, cacheReadTokens: seq * 10 }))
+  const run = events => buildSessionMetrics({ id: 'fixture', file: 'fake', events, records })
+  const metrics = run(events)
+  assert.deepEqual(run(parseSessionLog(events.map(e => JSON.stringify(e)).join('\n')).events).efficiency, metrics.efficiency)
+  const e = metrics.efficiency
+  assert.equal(e.stopSteps, 1)
+  assert.equal(e.stopCacheRead, 180)
+  assert.equal(e.redirectCalls, 2)
+  assert.equal(e.afterRedirectSteps, 1)
+  assert.equal(e.afterRedirectCacheRead, 100)
+  assert.equal(e.routedReads, 1)
+  assert.equal(e.advisorySteps, 1)
+  assert.equal(e.completedTurns, 2)
+  assert.equal(e.plannedTurns, 2)
+  assert.equal(e.completedPlans, 1)
+  assert.equal(aggregateSessions([metrics, metrics]).efficiency.planCompletionRate, 0.5)
+  assert.equal(aggregateSessions([]).efficiency.planCompletionRate, null)
+})
+
 test('compact and full event parsing produce identical metrics', () => {
   const file = findSessionFiles(fixture.sessionsRoot).find(candidate => candidate.includes('session-alpha-0001'))
   const records = alphaRecords().filter(record => record.sessionId === 'session-alpha-0001')

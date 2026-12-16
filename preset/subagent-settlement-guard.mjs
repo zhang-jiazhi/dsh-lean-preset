@@ -58,7 +58,7 @@ const DELIVERABLE_EXTENSIONS = new Set([
 const NEGATIVE_PREFIX_RE = /(?:未改(?:任何)?|未修改|没有修改|不改|禁止修改|未动(?:任何)?|did not modify|without modifying|no changes to|untouched)\s*[:：]?\s*$/i
 
 const FILE_INSPECTION_TOOLS = new Set(['read', 'read_image', 'grep'])
-const DELIVERY_PREFIX = /(?:已(?:交付|生成|创建|写入|写好|产出|修改)|只写了|交付(?:文件|物)?[：:]|(?:delivered files|deliverables|artifacts|files (?:created|written|modified))\s*:|\b(?:created|wrote|generated|delivered|updated))\s*[：:]?\s*(?:[-*]\s+)?$/iu
+const DELIVERY_PREFIX = /(?:\bsaved\s+|已(?:交付|生成|创建|写入|写好|产出|修改)|只写了|交付(?:文件|物)?[：:]|(?:delivered files|deliverables|artifacts|files (?:created|written|modified))\s*:|\b(?:created|wrote|generated|delivered|updated))\s*[：:]?\s*(?:[-*]\s+)?$/iu
 const DELIVERY_SUFFIX = /^\s*(?:已(?:写好|写入|生成|创建|交付|产出)|(?:was |is )(?:written|created|delivered)\b)/iu
 
 function positiveInt(value, fallback, max = 10) {
@@ -201,6 +201,7 @@ function freshState(cwd) {
     cwd,
     children: new Map(),
     inspections: new Map(),
+    ptcDispatches: new Map(),
     currentTurn: 0,
     lastHumanSeq: -1,
     nudgesThisTurn: 0,
@@ -452,9 +453,42 @@ export function apply(ctx, config = {}) {
         if (!omittedClosing && txt.trim().length > 0) {
           child.summarySnippet = txt.replace(/\s+/g, ' ').slice(0, MAX_SUMMARY_SNIPPET)
         }
+        // 不在此处提前标 consumed，确保消息送达后若先触发压缩仍能生成恢复锚点；
+        // requireActionOnStop 的免唤醒判定延后至 agent/turn-stopping。
+        child.settledDelivered = true
+        child.omittedClosing = omittedClosing
         child.consumed = false
         child.remindedSeq = null
         return
+      }
+      return
+    }
+    if (event.type === 'tool/ptc-dispatch-start') {
+      const data = event.data ?? {}
+      if (typeof data.name === 'string' && typeof data.parentCallId === 'string' && typeof data.subCallId === 'string') {
+        state.ptcDispatches.set(`${data.parentCallId}:${data.subCallId}`, { name: data.name, arguments: data.arguments })
+        if (state.ptcDispatches.size > 200) state.ptcDispatches.delete(state.ptcDispatches.keys().next().value)
+      }
+      return
+    }
+    if (event.type === 'tool/ptc-dispatch') {
+      const data = event.data ?? {}
+      if (typeof data.name !== 'string' || typeof data.parentCallId !== 'string' || typeof data.subCallId !== 'string') return
+      const key = `${data.parentCallId}:${data.subCallId}`
+      const started = state.ptcDispatches.get(key)
+      state.ptcDispatches.delete(key)
+      if (data.isError === true || data.error !== undefined || data.message?.isError === true) return
+      const argsString = typeof started?.arguments === 'string'
+        ? started.arguments
+        : (started?.arguments && typeof started.arguments === 'object' ? JSON.stringify(started.arguments) : '')
+      if (!argsString) return
+      for (const child of state.children.values()) {
+        if (child.status !== 'settled' || child.consumed || child.deliveredFiles.length === 0) continue
+        if ((state.host ?? null) !== (child.deliveredHost ?? null)) continue
+        for (const f of child.deliveredFiles) {
+          if (toolCallReferencesFile(data.name, argsString, f, state.cwd, child.deliveredCwd)) child.readFiles.add(f)
+        }
+        child.consumed = child.deliveredFiles.every(f => child.readFiles.has(f))
       }
       return
     }
@@ -462,9 +496,25 @@ export function apply(ctx, config = {}) {
       const data = event.data ?? {}
       const id = data.callId ?? data.message?.toolCallId ?? data.message?.source?.callId
       const inspections = state.inspections.get(id)
-      if (!inspections) return
+      const isErr = data.error !== undefined || data.isError === true || data.message?.isError === true
+      if (!inspections) {
+        // 识别透明分流到原生 read 的只读 Bash（带 leanNativeRead.path），同步满足子代理交付文件检查。
+        const routedPath = data.meta?.leanNativeRead?.path
+        if (!isErr && typeof routedPath === 'string' && routedPath.length > 0) {
+          const syntheticArgs = JSON.stringify({ file_path: routedPath })
+          for (const child of state.children.values()) {
+            if (child.status !== 'settled' || child.consumed || child.deliveredFiles.length === 0) continue
+            if ((state.host ?? null) !== (child.deliveredHost ?? null)) continue
+            for (const f of child.deliveredFiles) {
+              if (toolCallReferencesFile('read', syntheticArgs, f, state.cwd, child.deliveredCwd)) child.readFiles.add(f)
+            }
+            child.consumed = child.deliveredFiles.every(f => child.readFiles.has(f))
+          }
+        }
+        return
+      }
       state.inspections.delete(id)
-      if (data.error !== undefined || data.isError === true || data.message?.isError === true) return
+      if (isErr) return
       for (const { child, seq, path, resume } of inspections) {
         if (child.settledSeq !== seq || child.status !== 'settled') continue
         if (resume) {
@@ -507,9 +557,10 @@ export function apply(ctx, config = {}) {
       for (const child of state.children.values()) {
         if (child.status !== 'settled' || child.consumed) continue
         if (child.settledSeq !== null && event.seq <= child.settledSeq) continue
-        // Text-only completed child (no deliverable files): addressed by subsequent assistant reply.
+        // Text-only completed child (no deliverable files): only consumed when its reminder was actually delivered
+        // or the reply mentions it; overflow cold-recovered results must stay pending for a later notice.
         if (child.stopReason === 'completed' && child.deliveredFiles.length === 0) {
-          child.consumed = true
+          if (child.remindedSeq === (child.settledSeq ?? -1) || mentionsChild(txt, child)) child.consumed = true
           continue
         }
         // Incomplete child (max-tokens / error / aborted): explicit textual acknowledgment/takeover suffices.
@@ -585,6 +636,8 @@ export function apply(ctx, config = {}) {
               child.deliveredFiles = missed.files
               child.summarySnippet = missed.snippet
               child.readFiles = new Set()
+              child.settledDelivered = false
+              child.omittedClosing = false
               child.consumed = false
               child.recoveredTurn = missed.turn
               child.remindedSeq = null
@@ -610,6 +663,15 @@ export function apply(ctx, config = {}) {
       // human message) so historical settlements from earlier turns never re-fire.
       const recent = child.settledTurn === turn || (child.settledSeq !== null && child.settledSeq > state.lastHumanSeq)
       if (!recent) continue
+      // 已正常投递到上下文的纯文字完成回执（含 send_message 省略尾注），无交付文件且无报错时无需另起一步确认。
+      if (config.requireActionOnStop === true
+        && child.settledDelivered === true
+        && child.stopReason === 'completed'
+        && child.deliveredFiles.length === 0
+        && (Boolean(child.summarySnippet?.trim()) || child.omittedClosing === true)) {
+        child.consumed = true
+        continue
+      }
       unconsumed.push(child)
     }
 

@@ -10,12 +10,12 @@ import {
   OPEN_TODOS_OPEN,
   READ_OPEN,
   RECENT_COMMANDS_OPEN,
-} from '../compaction-file-ledger-entry-20261214-redteam3.mjs'
+} from '../compaction-file-ledger-entry-20261216-opt13.mjs'
 import { findClosestSnippet, quickSyntaxCheck } from '../edit-recovery.mjs'
-import { applyAtomicEdits } from '../multi-edit-entry-20261214-redteam3.mjs'
-import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261214-redteam3.mjs'
-import { apply as applyNormalizer } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
-import { apply as applyGateway } from '../tool-gateway-entry-20261214-redteam3.mjs'
+import { applyAtomicEdits } from '../multi-edit-entry-20261214-fix4.mjs'
+import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261216-opt13.mjs'
+import { apply as applyNormalizer } from '../tool-call-normalizer-entry-20261216-opt13.mjs'
+import { apply as applyGateway } from '../tool-gateway-entry-20261215-redteam4.mjs'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
 test('ergo-1: tool_gateway search embeds compact signatures and describe supports batch names[]', async t => {

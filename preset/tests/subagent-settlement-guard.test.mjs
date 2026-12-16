@@ -80,6 +80,18 @@ test('extractDeliverableFiles extracts real deliverables and ignores binaries, U
   assert.equal(toolCallTargetsChild('send_message', '{"agent":"tradebatch-a","message":"继续"}', { name: 'tradebatch-a', childId: 'c1' }), true)
 })
 
+test('仅有正常文本回执时不重启模型，未检查的文件和失败仍提醒', async () => {
+  for (const [stopReason, text, expected] of [['completed', 'Reviewed code. No edits.', 0], ['completed', 'Saved `src/out.md`.', 1], ['error', 'Incomplete work.', 1]]) {
+    const h = createMockHarness({ requireActionOnStop: true })
+    h.session.push('turn/start', { turn: 8 })
+    h.session.push('subagent/catalog', { childId: 'first-1', name: 'fixture', mode: 'continuable' })
+    h.session.push('user/message', { source: { kind: 'subagent-settled', senderSessionId: 'first-1', stopReason }, content: [{ type: 'text', text }] })
+    h.session.push('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] } })
+    await h.fireTurnStopping(8)
+    assert.equal(h.injected.length, expected, text)
+  }
+})
+
 test('busy-turn skimmed deliverable triggers exactly one stop-gate notice, then releases cleanly', async () => {
   const h = createMockHarness()
   h.session.push('turn/start', { turn: 46 })
@@ -254,9 +266,10 @@ test('preset mounts subagent-settlement-guard in lean.patch.yml', async () => {
   const preset = flatten(patch.flatMap((e) => e.insert ?? [])).find((r) => r.id === 'preset-lean')
   const row = flatten(preset.config.plugins).find((r) => r.id === 'subagent-settlement-guard')
   assert.ok(row, 'subagent-settlement-guard row missing from lean.patch.yml')
-  assert.match(row.name, /subagent-settlement-guard-entry-20261214-redteam3\.mjs$/)
+  assert.match(row.name, /subagent-settlement-guard-entry-20261216-redteam5\.mjs$/)
   assert.equal(row.disabled, undefined)
   assert.equal(row.config.coldReconcile, true)
+  assert.equal(row.config.requireActionOnStop, true)
 })
 
 test('receipt projection preserves failures, structured results and results without an artifact', async () => {

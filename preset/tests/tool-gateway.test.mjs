@@ -1014,3 +1014,57 @@ test('passing a raw string input returns single/batch-accurate wrapping or JSON 
   assert.doesNotMatch(badJsonErr.message, /Wrap the string/)
   assert.equal(f.executed.length, 0)
 })
+
+test('20261215-opt2: tool_gateway admits send_message for parent sessions that spawned a subagent without mutating top-level tools', async () => {
+  const f = fixture()
+  const sendMsg = {
+    name: 'send_message',
+    description: 'Send a follow-up message to a subagent.',
+    parameters: { type: 'object', properties: { agent: { type: 'string' }, message: { type: 'string' } }, required: ['agent', 'message'] },
+    output: { schema: { type: 'object' }, render: () => [] },
+    execute: async () => ({ delivered: true }),
+  }
+  // Intentionally NOT marked gateway-eligible (matches tool-bootstrap leaving TEAM_TOOL_NAMES unmarked).
+  f.definitions.set('send_message', sendMsg)
+
+  // 1) Clean root parent with NO spawned subagent: send_message stays Team-only rejected.
+  const noChildAgent = {
+    session: {
+      ownEvents: () => [{ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] } }],
+      requestHeader: () => ({ tools: [{ name: 'bash' }, { name: 'subagent' }, { name: 'tool_gateway' }] }),
+    },
+  }
+  await assert.rejects(
+    () => f.tool.execute({ action: 'call', name: 'send_message', input: { agent: 'redteam-audit', message: 're-check' } }, { agent: noChildAgent, signal: new AbortController().signal }),
+    /Team-only tool/,
+  )
+
+  // 2) Parent session that HAS spawned a subagent (and send_message is hidden from direct tools): gateway allows describe & call!
+  const withChildAgent = {
+    session: {
+      ownEvents: () => [{ type: 'tool/call', data: { name: 'subagent', callId: 'c1', arguments: '{}' } }],
+      requestHeader: () => ({ tools: [{ name: 'bash' }, { name: 'subagent' }, { name: 'tool_gateway' }] }),
+    },
+  }
+  const desc = await f.tool.execute({ action: 'describe', name: 'send_message' }, { agent: withChildAgent })
+  assert.match(desc.text, /"name": "send_message"/)
+  const sent = await f.tool.execute(
+    { action: 'call', name: 'send_message', input: { agent: 'redteam-audit', message: 're-check' } },
+    { agent: withChildAgent, signal: new AbortController().signal },
+  )
+  assert.equal(f.executed.length, 1)
+  assert.equal(f.executed[0].calls[0].name, 'send_message')
+  assert.equal(sent.text, 'hidden result')
+
+  // 3) When send_message IS already directly visible (e.g. Team mode / child), gateway tells caller to call it directly.
+  const directVisibleAgent = {
+    session: {
+      ownEvents: () => [{ type: 'tool/call', data: { name: 'subagent', callId: 'c1', arguments: '{}' } }],
+      requestHeader: () => ({ tools: [{ name: 'bash' }, { name: 'send_message' }, { name: 'tool_gateway' }] }),
+    },
+  }
+  await assert.rejects(
+    () => f.tool.execute({ action: 'call', name: 'send_message', input: { agent: 'redteam-audit', message: 're-check' } }, { agent: directVisibleAgent, signal: new AbortController().signal }),
+    /already visible in your tool list/,
+  )
+})

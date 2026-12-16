@@ -356,7 +356,7 @@ test('real host jobs and Timeline registrations keep their describe examples usa
   })
   await ctx.plugin(await runtime('@deepseek-ai/dsh-tool-jobs'), {})
   await ctx.plugin(await runtime('@deepseek-ai/dsh-timeline'), {})
-  const { apply: gateway } = await import('../tool-gateway-entry-20261214-redteam3.mjs')
+  const { apply: gateway } = await import('../tool-gateway-entry-20261215-redteam4.mjs')
   const { markGatewayEligible } = await import('../gateway-policy.mjs?release=20261106-fixes')
   await gateway(ctx)
   for (const name of ['job_output', 'timeline_tree', 'timeline_tasks']) {
@@ -388,7 +388,7 @@ test('real dsh-lean-batch registration produces a validated, REPL-safe describe 
   assert.ok(leanBatchUrl, 'dsh-lean-batch must be reachable from either layout')
   const leanBatch = await import(leanBatchUrl.href)
   await ctx.plugin(leanBatch, {})
-  const { apply: gateway } = await import('../tool-gateway-entry-20261214-redteam3.mjs')
+  const { apply: gateway } = await import('../tool-gateway-entry-20261215-redteam4.mjs')
   const { markGatewayEligible } = await import('../gateway-policy.mjs?release=20261106-fixes')
   await gateway(ctx)
   const target = toolView(ctx.tools).visible.get('batch')

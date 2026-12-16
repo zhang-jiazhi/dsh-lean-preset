@@ -20,6 +20,7 @@
  */
 
 import { arbitrateStepNotice, clearStepNoticeSession } from './notice-bus.mjs?release=20261210-redteam'
+import { callIdOf, failedResult, parseArguments, isCheck, receiptCommandStatus } from './session-evidence.mjs?release=20261216-opt13'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'lean-todo-anchor'
@@ -138,11 +139,26 @@ function assistantToolCalls(eventData) {
   return content.filter((block) => block?.type === 'tool-call' && typeof block.name === 'string')
 }
 
+/** 经 tool_gateway 调用的元/等待类工具同样不算实质工作；发现类查询也不算。 */
+function isNonWorkToolCall(block) {
+  if (typeof block?.name !== 'string') return false
+  if (NON_WORK_TOOLS.has(block.name)) return true
+  if (block.name !== 'tool_gateway') return false
+  let args = block.arguments
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args) } catch { return false }
+  }
+  if (!args || typeof args !== 'object') return false
+  if (args.action === 'search' || args.action === 'describe' || args.action === 'list') return true
+  if (Array.isArray(args.calls)) return args.calls.length > 0 && args.calls.every(item => NON_WORK_TOOLS.has(item?.name))
+  return typeof args.name === 'string' && NON_WORK_TOOLS.has(args.name)
+}
+
 /** Count substantive tool-call blocks inside an `assistant/message` event. */
 function countWorkToolCalls(eventData) {
   let count = 0
   for (const block of assistantToolCalls(eventData)) {
-    if (!NON_WORK_TOOLS.has(block.name)) count += 1
+    if (!isNonWorkToolCall(block)) count += 1
   }
   return count
 }
@@ -155,7 +171,7 @@ function isPureWaitOrMetaStep(eventData) {
   for (const block of content) {
     if (block?.type !== 'tool-call' || typeof block.name !== 'string') continue
     sawTool = true
-    if (!NON_WORK_TOOLS.has(block.name)) return false
+    if (!isNonWorkToolCall(block)) return false
   }
   return sawTool
 }
@@ -209,7 +225,39 @@ function closeoutText(todos) {
 
 function receiptKind(message) {
   if (message?.source?.kind !== NOTICE_SOURCE || message.source.form !== 'notice' || typeof message.id !== 'string') return
-  return /^lean-todo-(anchor|stale|missing|closeout)-\d+-\d+$/.exec(message.id)?.[1]
+  return /^lean-todo-(anchor|stale|missing|finish|closeout)-\d+-\d+$/.exec(message.id)?.[1]
+}
+
+// 只给明确的最后验证项搭车。收据是送达凭据，不代表 Todo 已完成。
+function canFinish(state) {
+  const open = openTodos(state.todos)
+  return open.length === 1 && open[0].status === 'in_progress'
+    && /(?:验证|核验|回归|测试|检查|验收|复验|\b(?:tests?|testing|verify|verification|lint|typecheck|validation)\b)/i.test(open[0].content)
+    && state.verified && !state.failed && !state.checks.size && state.workStepsSinceTodo > 0
+    && !state.activeJobs.size && !state.lastToolStepPaused
+}
+
+function resetFinish(state) {
+  state.verified = state.failed = state.finishDelivered = false
+  state.checks.clear()
+  if (state.pending?.kind === 'finish') state.pending = null
+}
+
+function observeCheck(state, event) {
+  const d = event.data ?? {}
+  if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') {
+    const id = event.type === 'tool/call' ? d.callId : d.subCallId
+    if (d.name === 'bash' && id && isCheck(parseArguments(d.arguments)?.command)) state.checks.add(id)
+    else if (['edit','write','multi_edit','apply_patch','ssh','bash'].includes(d.name)) {
+      state.checks.clear()
+      state.verified = false
+    }
+  } else if (event.type === 'tool/result' || event.type === 'tool/ptc-dispatch') {
+    const id = event.type === 'tool/result' ? callIdOf(d) : d.subCallId
+    const check = state.checks.delete(id)
+    if (failedResult(d) || ((check || d.meta?.leanBash) && receiptCommandStatus(d) !== 'ok')) state.failed = true
+    else if (check) state.verified = true
+  }
 }
 
 function freshState() {
@@ -219,6 +267,7 @@ function freshState() {
     workStepsSinceTodo: 0,
     lastToolStepPaused: false,
     closeoutNudged: false,
+    checks: new Set(), verified: false, failed: false, finishDelivered: false,
     activeJobs: new Set(),
     warnings: 0,
     ignoredStale: 0,
@@ -272,10 +321,13 @@ export function apply(ctx, config = {}) {
       state.workStepsSinceTodo = 0
       state.lastToolStepPaused = false
       state.closeoutNudged = false
+      resetFinish(state)
       state.pending = null
       state.injected = false
       return
     }
+    if (event.type === 'workspace-root/change') resetFinish(state)
+    if (closeoutGate && state.todos && event.type?.startsWith('tool/')) observeCheck(state, event)
     if (event.type === 'plan/mode') {
       if (typeof event.data?.active === 'boolean') state.planModeActive = event.data.active
       return
@@ -293,6 +345,7 @@ export function apply(ctx, config = {}) {
     if (event.type === 'todo/write') {
       const todos = parseTodos(event.data)
       if (todos === undefined) return
+      resetFinish(state)
       state.todos = todos
       state.steps = 0
       state.workStepsSinceTodo = 0
@@ -314,6 +367,7 @@ export function apply(ctx, config = {}) {
       // no open todos exist leaves a ghost flag that fires right after a future
       // `todo_write` creates a brand-new list.
       if (event.data?.error !== undefined) return
+      resetFinish(state)
       if (openTodos(state.todos).length > 0) state.anchored = true
       state.warnings = 0
       state.ignoredStale = 0
@@ -323,6 +377,9 @@ export function apply(ctx, config = {}) {
       const calls = assistantToolCalls(event.data)
       const workCalls = countWorkToolCalls(event.data)
       if (calls.length > 0) {
+        state.finishDelivered = false
+        state.verified = false
+        state.checks.clear()
         state.lastToolStepPaused = calls.some((block) => PAUSE_HANDOFF_TOOLS.has(block.name))
           || calls.every((block) => block.name === 'wait_agent')
       }
@@ -354,6 +411,9 @@ export function apply(ctx, config = {}) {
         } else if (kind === 'missing') {
           state.warnings += 1
           state.missingReminded = true
+        } else if (kind === 'finish') {
+          state.warnings++
+          state.finishDelivered = true
         } else if (kind === 'closeout') {
           state.closeoutNudged = true
         }
@@ -362,6 +422,7 @@ export function apply(ctx, config = {}) {
         return
       }
       const sourceKind = event.data?.source?.kind
+      if (sourceKind === 'user' || sourceKind === 'subagent-settled') resetFinish(state)
       if (sourceKind === 'user') {
         if (openTodos(state.todos).length === 0) {
           // A fresh human prompt when no open todos remain starts a new task
@@ -416,8 +477,13 @@ export function apply(ctx, config = {}) {
       }
       // Subagents use a dedicated looser threshold (0 disables) so short child runs stay quiet while long runs keep updating todos.
       if (isSubagent && subagentStaleSteps === 0) return
-      // A single open item already marked in_progress means the model is finishing the last task; nudging is pure noise.
-      if (open.length === 1 && open[0].status === 'in_progress') return
+      if (open.length === 1 && open[0].status === 'in_progress') {
+        if (closeoutGate && !isSubagent && !inPlanMode && !state.finishDelivered && state.warnings < maxPerTurn && canFinish(state)) {
+          state.pending = { kind: 'finish', id: `lean-todo-finish-${step}-${++counter}`,
+            text: 'Check passed. Close the last todo with todo_write if all work is complete. Keep blocked work open.' }
+        }
+        return
+      }
       // Remaining work is nearly done: a stale nudge here only buys a full-list
       // rewrite, not supervision. Post-compaction anchors bypass this gate.
       if (open.length < staleMinOpenItems) return
@@ -545,6 +611,7 @@ export function apply(ctx, config = {}) {
     if (state.closeoutNudged) return
     if (state.lastToolStepPaused) return
     if (state.workStepsSinceTodo < 1) return
+    if (state.finishDelivered && canFinish(state)) return
     if (openTodos(state.todos).length === 0) return
     if (state.activeJobs.size > 0) {
       // 宿主重启会丢失内存任务。只在准备提醒时排除已消失的旧登记，查询失败则继续等待。

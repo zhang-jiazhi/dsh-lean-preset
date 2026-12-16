@@ -321,7 +321,7 @@ const parameters = {
     },
     timeoutMs: {
       type: 'number',
-      description: 'Wall-clock limit for the whole remote call. Default 300000 ms. The remote side gets a watchdog 2 s earlier and kills its own process tree, so a timeout does not leave the remote program running.',
+      description: 'Wall-clock limit for the whole remote call. Default 300000 ms. The remote side always gets a watchdog 2 s earlier and kills its own process tree; values ≤ 3 s are extended to the minimum watchdog window so the remote process is still cleaned up.',
     },
   },
   required: ['host', 'script'],
@@ -339,16 +339,18 @@ export function apply(ctx, config = {}) {
     : DEFAULT_MAX_INLINE_BYTES
   const extraArgs = Array.isArray(config.extraArgs) ? config.extraArgs.filter(a => typeof a === 'string') : []
 
+  const sshOutcomeMeta = new WeakMap()
+
   ctx.tools.register({
     name: 'ssh',
     host: 'independent',
     description: [
       'Run a complete script on a remote host over OpenSSH (host alias from ~/.ssh/config).',
       '* Send the WHOLE pipeline in one `script`: package → copy → build → test → `tail -c 4000` the log. One call, one exit code, one summary — do not chain several ssh calls for one build.',
-      '* The script travels on stdin (`bash -s`, or `-EncodedCommand` for Windows), so quotes, CRLF and non-ASCII paths are safe; no local escaping needed.',
+      '* The script travels on stdin (POSIX reads it from fd 3 with /dev/null command stdin; Windows uses `-EncodedCommand`), so quotes, CRLF and non-ASCII paths are safe; no local escaping needed.',
       '* Runs with BatchMode=yes: a missing key fails immediately instead of hanging. It cannot answer a password prompt.',
       '* Non-zero exit is reported as output plus `[exit code: N]`, not thrown.',
-      '* Long output is middle-truncated; the full text is saved to a temp file whose path is printed in the result.',
+      '* Long output is middle-truncated; captured output is saved to a temp file when over the inline limit. Each stream is capped at maxOutputBytes, so when the cap is reached the spill contains only the captured prefix and a notice is added.',
       '* A remote watchdog enforces `timeoutMs` on the remote side too: POSIX runs the program under `timeout --signal=KILL`, PowerShell under `Start-Process` + `taskkill /T /F`. PowerShell watchdog kills include `[remote watchdog: …]`; POSIX watchdogs report their exit status without guessing when a script independently returned the same code.',
     ].join('\n'),
     parameters,
@@ -362,6 +364,28 @@ export function apply(ctx, config = {}) {
         required: ['text'],
       },
       render: (_args, value) => [{ type: 'text', text: value.text }],
+      presentationMeta: (args, value) => {
+        const recorded = value && typeof value === 'object' ? sshOutcomeMeta.get(value) : undefined
+        if (recorded) return { leanSsh: recorded }
+        const text = typeof value?.text === 'string' ? value.text : ''
+        const exitMatch = /\n?\[exit code: (-?\d+); [0-9.]+s\](?:\n\[[^\]]+\])*(?:\n\(no output\))?$/.exec(text)
+        const sigMatch = /\n\[signal: ([^\]]+)\](?:\n\[[^\]]+\])*(?:\n\(no output\))?$/.exec(text)
+        const timedOut = /\n\[(?:timeout: aborted after |remote watchdog: )[^\]]+\](?:\n\[[^\]]+\])*(?:\n\(no output\))?$/.test(text)
+        const aborted = /\n\[aborted: caller signal\](?:\n\[[^\]]+\])*(?:\n\(no output\))?$/.test(text)
+        if (exitMatch || sigMatch || timedOut || aborted) {
+          return {
+            leanSsh: {
+              host: typeof args?.host === 'string' ? args.host.trim() : '',
+              shell: args?.shell === 'powershell' ? 'powershell' : 'posix',
+              exitCode: exitMatch ? Number(exitMatch[1]) : null,
+              signal: sigMatch ? sigMatch[1] : null,
+              timedOut,
+              aborted,
+            },
+          }
+        }
+        return {}
+      },
     },
     async execute(args, exec) {
       const host = validateSshHost(args.host)
@@ -370,11 +394,11 @@ export function apply(ctx, config = {}) {
       const shell = args.shell === 'powershell' ? 'powershell' : 'posix'
       const workdir = typeof args.workdir === 'string' && args.workdir.length > 0 ? args.workdir : undefined
       const limitMs = Number.isSafeInteger(args.timeoutMs) && args.timeoutMs > 0 ? args.timeoutMs : timeoutMs
-      // Arm the remote watchdog slightly earlier than the local abort so the
-      // remote can report a timeout instead of being abandoned mid-write.
-      const remoteLimitMs = limitMs > REMOTE_TIMEOUT_GRACE_MS + REMOTE_TIMEOUT_MIN_MS
-        ? limitMs - REMOTE_TIMEOUT_GRACE_MS
-        : undefined
+      // Always arm the remote watchdog (at least 1 s) slightly before the local abort;
+      // tiny caller timeouts extend the local deadline to the watchdog window + grace
+      // so the remote process is cleaned up and its timeout can be reported.
+      const remoteLimitMs = Math.max(REMOTE_TIMEOUT_MIN_MS, limitMs - REMOTE_TIMEOUT_GRACE_MS)
+      const localLimitMs = Math.max(limitMs, remoteLimitMs + REMOTE_TIMEOUT_GRACE_MS)
 
       let sshBinary
       try {
@@ -389,8 +413,8 @@ export function apply(ctx, config = {}) {
       let callerAborted = false
       const timer = setTimeout(() => {
         deadlineExpired = true
-        controller.abort(new Error(`timed out after ${String(limitMs)} ms`))
-      }, limitMs)
+        controller.abort(new Error(`timed out after ${String(localLimitMs)} ms`))
+      }, localLimitMs)
       let onCallerAbort
       if (exec?.signal !== undefined) {
         if (exec.signal.aborted) {
@@ -446,9 +470,12 @@ export function apply(ctx, config = {}) {
 
       let stdout = ''
       let stderr = ''
+      let captureCapped = false
       try {
         stdout = handle.collected.stdout.readFrom(0).text
         stderr = handle.collected.stderr.readFrom(0).text
+        const nearCap = bytes => bytes >= maxOutputBytes - 8
+        captureCapped = nearCap(Buffer.byteLength(stdout, 'utf8')) || nearCap(Buffer.byteLength(stderr, 'utf8'))
       } catch {
         // Collected readers may be unavailable on some backends; tolerate and
         // report the exit status alone.
@@ -487,14 +514,24 @@ export function apply(ctx, config = {}) {
           : outcome?.status === 'killed' ? 'killed' : 'unknown'
       const statusText = exitCode !== null ? `exit code: ${exitCode}` : `exit: ${resultStatus}`
       const notes = [`[${statusText}; ${(elapsed / 1000).toFixed(1)}s]`]
-      if (deadlineExpired) notes.push(`[timeout: aborted after ${String(limitMs)} ms]`)
+      if (deadlineExpired) notes.push(`[timeout: aborted after ${String(localLimitMs)} ms]`)
       else if (callerAborted) notes.push('[aborted: caller signal]')
       if (signal !== null) notes.push(`[signal: ${signal}]`)
+      if (captureCapped) notes.push(`[output cap: per-stream capture reached ${String(maxOutputBytes)} bytes; spill (if any) contains only the captured prefix, not a guaranteed full log]`)
       if (remoteWatchdog) {
         notes.push(`[remote watchdog: the remote program was killed after its ${watchdogSeconds(remoteLimitMs)}s deadline]`)
       }
       if (body.length === 0) notes.push('(no output)')
-      return { text: [body, ...notes].filter(part => part.length > 0).join('\n') }
+      const result = { text: [body, ...notes].filter(part => part.length > 0).join('\n') }
+      sshOutcomeMeta.set(result, {
+        host,
+        shell,
+        exitCode,
+        signal,
+        timedOut: deadlineExpired || remoteWatchdog,
+        aborted: callerAborted,
+      })
+      return result
     },
   })
 }

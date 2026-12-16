@@ -59,11 +59,11 @@
 
 import nodePath from 'node:path'
 import { homedir } from 'node:os'
-import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261213-redteam2'
+import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261216-netpar'
 import { installCompactionHook } from './compaction-hook-slot.mjs?release=20261208-final'
-import { callIdOf, evidenceEvent, failedResult, foldEvidence, freshEvidence, humanDirection, isCheck, parseArguments, receiptCommandStatus } from './session-evidence.mjs?release=20261214-redteam3'
-import { rememberWorkingSet, workingSetText } from './checkpoint-working-set.mjs?release=20261214-redteam3'
-export { parseArguments, pathsOfCall } from './session-evidence.mjs?release=20261214-redteam3'
+import { callIdOf, evidenceEvent, failedResult, foldEvidence, freshEvidence, humanDirection, isCheck, parseArguments, receiptCommandStatus } from './session-evidence.mjs?release=20261216-opt13'
+import { rememberWorkingSet, workingSetText } from './checkpoint-working-set.mjs?release=20261216-opt13'
+export { parseArguments, pathsOfCall } from './session-evidence.mjs?release=20261216-opt13'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'lean-compaction-file-ledger'
@@ -379,7 +379,8 @@ export function ledgerText(ledger, options) {
     const cmdLines = recentCommands.map(entry => {
       const host = entry.host || activeHost ? `[host:${entry.host ?? 'local'}] ` : ''
       const cwd = entry.cwd && entry.cwd !== ledger.evidence?.cwd ? `[cwd:${clipLine(entry.cwd, 160)}] ` : ''
-      const stale = entry.check && entry.status === 'ok' && entry.revision < ledger.evidence?.revision
+      const changed = entry.proof ? entry.proof.change === 'confirmed' : entry.revision < ledger.evidence?.revision
+      const stale = entry.check && entry.status === 'ok' && changed
       return `${host}${cwd}[${entry.status}] ${entry.cmd}${stale ? ' (predates later file edits)' : ''}`
     })
     const cmdBlock = renderBlock(RECENT_COMMANDS_OPEN, RECENT_COMMANDS_CLOSE, cmdLines, MAX_COMMANDS, cmdBudget)
@@ -696,6 +697,7 @@ export function apply(ctx, config = {}) {
         const ledger = ledgerFor(session)
         const firstLine = rawCmd.split(/\r?\n/, 1)[0]
         const entry = {
+          proof: ledger.evidence.pending.get(data.callId)?.check,
           cmd: clipLine(firstLine, MAX_COMMAND_LINE_CHARS), status: 'pending', check: isCheck(rawCmd), revision: ledger.evidence.revision,
           host: ledger.evidence.host,
           cwd: typeof parsed.workdir === 'string' && parsed.workdir ? parsed.workdir : ledger.evidence.cwd,

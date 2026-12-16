@@ -1,4 +1,4 @@
-import { evidencePath, inWorkspace, parseArguments, splitHostPath, tagHostPath } from './session-evidence.mjs?release=20261214-redteam3'
+import { evidencePath, inWorkspace, parseArguments, splitHostPath, tagHostPath } from './session-evidence.mjs?release=20261216-opt13'
 
 // 常态只留少量调用标识，不复制工具正文。恢复只查看本次确实被摘要替代的消息。
 const CANDIDATES = 8, MAX_FILES = 2, MAX_CHARS = 1200, CLIP_CHARS = 440

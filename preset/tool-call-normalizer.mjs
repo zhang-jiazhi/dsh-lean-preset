@@ -29,13 +29,14 @@ import { stripTypeScriptTypes } from 'node:module'
 import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
-import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261213-redteam2'
-import { planNativeBashInspection } from './bash-native-inspection.mjs'
-import { createProgramBashFeedback } from './program-bash-feedback.mjs?release=20261214-redteam3'
-import { isCheck } from './session-evidence.mjs?release=20261214-redteam3'
-import { commandStatus } from './bash-command-outcome.mjs?release=20261214-redteam3'
-import { bashRuleGuardReason, latestHumanText } from './bash-rule-guard.mjs?release=20261214-redteam3'
-import { compactBrowserSnapshotText, isBrowserSnapshotTool } from './browser-compact.mjs?release=20261214-redteam3'
+import { registryState } from './tool-registry-compat.mjs'
+import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261216-netpar'
+import { planNativeBashInspection } from './bash-native-inspection.mjs?release=20261216-redteam5'
+import { createProgramBashFeedback } from './program-bash-feedback.mjs?release=20261216-routing'
+import { isCheck } from './session-evidence.mjs?release=20261216-opt13'
+import { commandStatus, recordNativeReadOutcome } from './bash-command-outcome.mjs?release=20261216-redteam5'
+import { bashRuleGuardReason, latestHumanText } from './bash-rule-guard.mjs?release=20261215-redteam4'
+import { compactBrowserSnapshotText, isBrowserSnapshotTool } from './browser-compact.mjs?release=20261214-fix4'
 import { findClosestSnippetFromFile, quickSyntaxCheck } from './edit-recovery.mjs?release=20261214-redteam3'
 export { bashRuleGuardReason, compactBrowserSnapshotText, findClosestSnippetFromFile, quickSyntaxCheck }
 
@@ -77,6 +78,36 @@ const strictlyWider = (requested, effective) => {
   return requestedRank === undefined || effectiveRank === undefined || requestedRank > effectiveRank
 }
 
+/** 校验 read 行区间别名参数，防止宿主忽略未知键后静默返回 1..2000 行。 */
+export function readLineAliasError(args) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return undefined
+  const hasStart = Object.hasOwn(args, 'start_line') || Object.hasOwn(args, 'startLine')
+  const hasEnd = Object.hasOwn(args, 'end_line') || Object.hasOwn(args, 'endLine')
+  if (!hasStart && !hasEnd) return undefined
+  if (Object.hasOwn(args, 'start_line') && Object.hasOwn(args, 'startLine')) {
+    return 'read: pass only one of "start_line" or "offset" (positive integer >= 1).'
+  }
+  if (Object.hasOwn(args, 'end_line') && Object.hasOwn(args, 'endLine')) {
+    return 'read: pass only one of "end_line" or "limit" (positive integer >= start).'
+  }
+  if (hasStart && args.offset !== undefined) {
+    return 'read: do not pass both "offset" and "start_line". Use offset + limit (or start_line + end_line).'
+  }
+  if (hasEnd && args.limit !== undefined) {
+    return 'read: do not pass both "limit" and "end_line". Use offset + limit (or start_line + end_line).'
+  }
+  const rawStart = args.start_line ?? args.startLine
+  const rawEnd = args.end_line ?? args.endLine
+  const start = args.offset !== undefined ? args.offset : (hasStart ? rawStart : 1)
+  if (!Number.isSafeInteger(start) || start < 1) {
+    return 'read: start_line/offset must be a positive integer >= 1.'
+  }
+  if (hasEnd && (!Number.isSafeInteger(rawEnd) || rawEnd < start)) {
+    return `read: end_line (${String(rawEnd)}) must be an integer >= start (${String(start)}). Use offset=start, limit=end-start+1.`
+  }
+  return undefined
+}
+
 /** Pure argument normalizer, exported for regression tests. */
 export function normalizeToolArguments(name, args, effectiveMode, options = {}) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return args
@@ -84,6 +115,23 @@ export function normalizeToolArguments(name, args, effectiveMode, options = {}) 
   const mutate = () => {
     if (next === args) next = { ...args }
     return next
+  }
+  if (name === 'read') {
+    // 兼容 start_line/end_line（及驼峰别名）闭区间参数，自动折算为宿主 read 的 offset/limit；冲突或非法区间留给 pre-execute 显式拒绝。
+    const hasStart = Object.hasOwn(next, 'start_line') || Object.hasOwn(next, 'startLine')
+    const hasEnd = Object.hasOwn(next, 'end_line') || Object.hasOwn(next, 'endLine')
+    if ((hasStart || hasEnd) && readLineAliasError(next) === undefined) {
+      const rawStart = next.start_line ?? next.startLine
+      const rawEnd = next.end_line ?? next.endLine
+      const start = next.offset !== undefined ? next.offset : (hasStart ? rawStart : 1)
+      const normalized = mutate()
+      if (normalized.offset === undefined) normalized.offset = start
+      if (hasEnd && normalized.limit === undefined) normalized.limit = rawEnd - start + 1
+      delete normalized.start_line
+      delete normalized.startLine
+      delete normalized.end_line
+      delete normalized.endLine
+    }
   }
   if (name === 'bash') {
     const normalized = mutate()
@@ -115,6 +163,12 @@ export function normalizeToolArguments(name, args, effectiveMode, options = {}) 
         const normalized = mutate()
         delete normalized[field]
       }
+    }
+    // 宿主校验要求 reasoning_effort 必须与 provider+model 成对出现；若两者均未指定（模型意图继承父模型/走路由默认），
+    // 前置剥离裸 reasoning_effort，交由 subagent-model-router 按默认策略接管，避免整批并发子代理被 INVALID_ARGS 打回。
+    if ((name === 'subagent' || name === 'subagent_fork')
+      && !nonEmpty(next.provider) && !nonEmpty(next.model) && nonEmpty(next.reasoning_effort)) {
+      delete mutate().reasoning_effort
     }
   }
   if (name === 'job_output') {
@@ -398,19 +452,23 @@ export function truncateToolOutput(text, maxBytes, options = {}) {
     }
   }
   let notice = savedPath
-    ? `\n... ${BASH_TRUNCATED_MARKER} ${buf.length}B > ${maxBytes}B; full output saved to ${savedPath} — inspect with rg or read offset] ...\n`
+    ? `\n... ${BASH_TRUNCATED_MARKER} ${buf.length}B > ${maxBytes}B; full output saved to ${savedPath} — inspect with native grep or read offset] ...\n`
     : sensitive
       ? `\n... ${BASH_TRUNCATED_MARKER} ${buf.length}B > ${maxBytes}B; spill skipped (sensitive token pattern)] ...\n`
       : `\n... ${BASH_TRUNCATED_MARKER} ${buf.length}B > ${maxBytes}B] ...\n`
   if (Buffer.byteLength(notice, 'utf8') > maxBytes - 64) {
     notice = `\n... ${BASH_TRUNCATED_MARKER} ${buf.length}B] ...\n`
   }
-  const noticeBytes = Buffer.byteLength(notice, 'utf8')
-  const budget = Math.max(0, maxBytes - noticeBytes)
+  const hint = options.programHint
+    ? (savedPath && notice.includes(savedPath) ? '[lean run_code cap] Return a summary. Read saved slices if needed.'
+      : '[lean run_code cap] No log available. Inspect a smaller summary.')
+    : ''
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(notice + hint, 'utf8'))
   const headBytes = Math.floor(budget * 0.35)
-  const tailBytes = Math.max(0, budget - headBytes)
-  const truncatedText = `${utf8Prefix(buf, headBytes)}${notice}${utf8Suffix(buf, tailBytes)}`
-  return { text: truncatedText, truncated: true, savedPath, sensitive, originalBytes: buf.length }
+  const head = utf8Prefix(buf, headBytes)
+  const tail = utf8Suffix(buf, budget - headBytes)
+  return { text: head + notice + tail, truncated: true, savedPath, sensitive, originalBytes: buf.length,
+    ...(options.programBlocks ? { head, tail, notice, hint } : {}) }
 }
 
 export function truncateBashOutput(text, maxBytes, options = {}) {
@@ -432,10 +490,29 @@ const truncateContentBlocks = (blocks, maxBytes, filePrefix = 'dsh-tool-out', ba
   const textBlocks = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string')
   if (textBlocks.length === 0) return { blocks, truncated: false }
   const combined = textBlocks.map(block => block.text).join('\n')
-  const { text, truncated } = bash
+  const programBlocks = filePrefix === 'dsh-runcode-out'
+  const projected = bash
     ? truncateBashOutput(combined, maxBytes, { ...bash, ...extraOptions })
-    : truncateToolOutput(combined, maxBytes, { filePrefix, ...extraOptions })
+    : truncateToolOutput(combined, maxBytes, { filePrefix, programBlocks, ...extraOptions })
+  const { text, truncated } = projected
   if (!truncated) return { blocks, truncated: false }
+  if (programBlocks) {
+    // 按原来各文本块在拼接字符串中的区间投影，图片和标题保持原顺序。
+    const end = projected.head.length, start = combined.length - projected.tail.length
+    let offset = 0, omitted = false
+    const out = []
+    for (const block of blocks) {
+      if (block?.type !== 'text' || typeof block.text !== 'string') { out.push(block); continue }
+      const until = offset + block.text.length
+      let part = block.text.slice(0, Math.max(0, end - offset))
+      if (!omitted && until >= end) { part += projected.notice; omitted = true }
+      if (until > start) part += block.text.slice(Math.max(0, start - offset))
+      if (part) out.push({ ...block, text: part })
+      offset = until + 1
+    }
+    if (projected.hint) out.push({ type: 'text', text: projected.hint })
+    return { blocks: out, truncated: true }
+  }
   const nonText = blocks.filter(block => !(block?.type === 'text' && typeof block.text === 'string'))
   return { blocks: [{ type: 'text', text }, ...nonText], truncated: true }
 }
@@ -463,6 +540,43 @@ export function formatInvalidToolArgsNotice(failure, attempt, maxAttempts) {
     `[lean recovery ${attempt}/${maxAttempts}] Your previous tool call was rejected before execution (INVALID_TOOL_ARGUMENTS): ${summary}`,
     'Retry with valid JSON: escape any straight double quotes inside strings (use \\" or Chinese 「」), and split large multi-call batches into smaller calls if needed.',
   ].join('\n')
+}
+
+// 顶层纯文本查看复用当步声明。内层 read 的审批、权限、截断和错误都由宿主管线处理。
+// 只向调用者提供带来源标记的原生视图，程序内依赖原始 stdout 的调用不进入这里。
+async function nativeReadResult(exec, planned) {
+  const { input, cwd } = planned
+  const tools = exec.agent.ctx.tools
+  const { ToolExecutionPipeline } = registryState(tools).pipeline
+  const pipeline = new ToolExecutionPipeline(tools.ctx, {
+    get(name, agent, step) {
+      if (name !== 'read' || agent !== exec.agent || step !== exec.toolStep) return undefined
+      const definition = tools.get('read', agent)
+      return definition?.host === 'bound' && step.declares(definition) ? definition : undefined
+    },
+  })
+  const prepared = await pipeline.prepare({
+    name: 'read', arguments: input, agent: exec.agent, toolStep: exec.toolStep, signal: exec.signal,
+    callId: `lean-native-${randomUUID()}`, rootCallId: exec.rootCallId, parent: { token: exec.token, host: exec.host },
+  })
+  const outcome = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared
+  const result = await pipeline.complete(prepared.exec, outcome)
+  if (result.isError) return result
+  const reportedPath = typeof result?.value?.path === 'string' && result.value.path.trim().length > 0
+    ? result.value.path
+    : (typeof result?.meta?.path === 'string' && result.meta.path.trim().length > 0 ? result.meta.path : input.file_path)
+  planned.reportedPath = reportedPath
+  const text = '[LEAN native read]\n' + contentText(result.content)
+  const bashValue = {
+    kind: 'foreground', cwd, exitCode: 0, timedOut: false, aborted: false, signal: null, timeoutMs: 0,
+    stdout: { text, truncated: false }, stderr: { text: '', truncated: false },
+  }
+  recordNativeReadOutcome(exec.arguments, { path: reportedPath })
+  return {
+    isError: false, content: [{ type: 'text', text }],
+    value: bashValue,
+    ...(result.additionalContexts ? { additionalContexts: result.additionalContexts } : {}),
+  }
 }
 
 export function apply(ctx, config = {}) {
@@ -547,10 +661,12 @@ export function apply(ctx, config = {}) {
   const maxBashInlineBytes = positiveCap(config?.maxBashInlineBytes)
   const maxWebFetchInlineBytes = positiveCap(config?.maxWebFetchInlineBytes)
   const maxMcpInlineBytes = positiveCap(config?.maxMcpInlineBytes)
+  const maxRunCodeInlineBytes = positiveCap(config?.maxRunCodeInlineBytes)
   const compactBrowserSnapshots = config?.compactBrowserSnapshots !== false
   const inlineLimitFor = (exec) => {
     const toolName = exec?.name
     if (toolName === 'bash') return { limit: maxBashInlineBytes, prefix: 'dsh-bash-out' }
+    if (toolName === 'run_code') return { limit: maxRunCodeInlineBytes, prefix: 'dsh-runcode-out' }
     if (toolName === 'web_fetch') return { limit: maxWebFetchInlineBytes, prefix: 'dsh-webfetch-out' }
     if (typeof toolName === 'string' && toolName.startsWith('mcp__')) {
       // `mcp__rea__binary_session` has dedicated status projection (`projectReaStatus`)
@@ -582,6 +698,22 @@ export function apply(ctx, config = {}) {
   }
   const reasonFor = (receiver, exec) => guardEnabled && ownsBash(receiver, exec)
     ? bashRuleGuardReason(exec.arguments?.command, exec.agent.session, config) : undefined
+  const enforceNativeInspection = config?.guideNativeBashInspection === true && config.enforceNativeInspection === true
+  const nativeReads = new WeakMap()
+  const canRouteRead = (exec, plan) => {
+    if (!plan.nativeView || exec.host !== undefined || process.platform === 'win32'
+        || exec.definition?.host !== 'bound' || !exec.agent?.ctx?.tools || !exec.toolStep?.declares) return false
+    const { workdir } = exec.arguments
+    const cwd = liveCwdFor(exec)
+    if (!cwd || (workdir !== undefined && workdir !== '.' && workdir !== cwd)) return false
+    const tools = exec.agent.ctx.tools
+    const read = tools.get('read', exec.agent)
+    // 自定义 Bash 或其他输出契约仍返回原有的纠偏提示。
+    return read?.host === 'bound' && exec.toolStep.declares(read)
+      && read.output?.schema?.properties?.lines?.type === 'array'
+      && exec.definition.output?.schema?.oneOf?.some(s => s.properties?.kind?.const === 'foreground')
+      && !!registryState(tools)?.pipeline
+  }
   const routed = new WeakMap()
   const programBashFeedback = createProgramBashFeedback()
   if (config?.guideNativeBashInspection === true) {
@@ -593,35 +725,50 @@ export function apply(ctx, config = {}) {
     if (config?.guideNativeBashInspection !== true || !ownsBash(receiver, exec)
       || !exec.agent.session || typeof exec.callId !== 'string' || exec.rootCallId !== exec.callId || exec.parent !== undefined
       || !Array.isArray(exec.toolStep?.declarations)) return undefined
-    const plan = planNativeBashInspection(exec.arguments)
-    // 只引导到本步同执行位置声明的工具，不查全局注册表或偷偷代执行（与 program-bash-feedback 一致把缺省 host 视为 bound）。
+    const plan = planNativeBashInspection(exec.arguments, {
+      enforceNativeInspection, expandHomePaths: exec.host === undefined, routeNativeReads: config.routeNativeReads === true,
+    })
+    // 只考虑本步已声明的同主机工具，直接读取仍走宿主执行管线。
     const bashHost = exec.definition?.host ?? 'bound'
     if (!plan || !exec.toolStep.declarations.some(d => d.name === plan.tool && (d.host ?? 'bound') === bashHost)) return undefined
     return plan
   }
-  // 分流是选用建议，不是权限限制。每轮每类至多一次纠偏，原生工具不适用时允许正常回退。
-  const redirectOnce = (receiver, exec) => {
+  // LEAN 严格模式逐次纠偏。其他预设仍按每轮一次，保留旧版回退行为。
+  const redirectInspection = (receiver, exec) => {
     const plan = nativePlanFor(receiver, exec)
-    if (!plan?.input) return undefined
+    if (!plan?.input && !plan?.compoundRead && !plan?.lookup && !plan?.scripted) return undefined
     const session = exec.agent.session
+    if (latestHumanText(session).includes(exec.arguments.command.trim())) return undefined
+    if (enforceNativeInspection && !plan.scripted) return plan
+    const key = plan.scripted ? `run_code:scripted:${createHash('sha256').update(exec.arguments.command.trim()).digest('hex').slice(0, 16)}`
+      : plan.compoundRead ? `${plan.tool}:compound` : plan.tool
     let seen = routed.get(session)
-    if (seen?.has(plan.tool)) return undefined
-    const human = latestHumanText(session)
-    if (human.includes(exec.arguments.command.trim())) return undefined
+    if (seen?.has(key)) return undefined
     if (!seen) routed.set(session, seen = new Set())
-    seen.add(plan.tool)
+    seen.add(key)
     return plan
   }
   const routeInfo = { name: 'LeanNativeInspectionRoute', code: 'LEAN_NATIVE_INSPECTION' }
-  const routeReason = plan => `Native file inspection: call ${plan.tool}(${JSON.stringify(plan.input)}) directly. No Bash command ran.`
+  const routeReason = plan => {
+    if (plan.scripted) return 'Use run_code for scripted file checks. Batch independent tools.read/grep/glob calls with await Promise.all in chunks of 16–32 and inspect summaries. No Bash command ran.'
+    if (plan.lookup) return `Use native ${plan.tool} for file lookup. Send independent searches and reads in ONE step (≤8), or use run_code for scripted filtering. No Bash command ran.`
+    return plan.compoundRead
+      ? 'Do not use Bash (`cat`/`nl`/`sed`/`head`/`tail`) to read or slice files. Call native `read({file_path, offset, limit})` together in ONE parallel batch across all needed files/ranges (or ONE `run_code` call for scripted multi-file inspection). No Bash command ran.'
+      : `Native file inspection: call ${plan.tool}(${JSON.stringify(plan.input)}) directly — and batch all independent \`${plan.tool}\` calls together in ONE parallel step instead of serial Bash. No Bash command ran.`
+  }
   const guided = new WeakMap()
-  const nativeHint = (session, tool) => {
+  const NATIVE_HINT_REARM_EVERY = 6
+  const hintedSteps = new WeakSet()
+  const nativeHint = (session, tool, step) => {
     if (!session || typeof session !== 'object') return undefined
-    let seen = guided.get(session)
-    if (seen === undefined) guided.set(session, seen = new Set())
-    if (seen.has(tool)) return undefined
-    seen.add(tool)
-    return `LEAN tool choice: for the next plain file ${tool === 'grep' ? 'search' : tool === 'glob' ? 'lookup' : 'preview'}, call \`${tool}\` directly. Preserve Bash when exact shell matching, formatting or pipelines matter.`
+    if (step && hintedSteps.has(step)) return undefined
+    let counts = guided.get(session)
+    if (counts === undefined) guided.set(session, counts = new Map())
+    const count = (counts.get(tool) ?? 0) + 1
+    counts.set(tool, count)
+    if (count !== 1 && (count - 1) % NATIVE_HINT_REARM_EVERY !== 0) return undefined
+    if (step) hintedSteps.add(step)
+    return 'LEAN tool choice: call `' + tool + '` directly for files. Batch independent calls or use run_code for filtering.'
   }
   const guardInfo = { name: 'LeanRuleGuard', code: 'LEAN_RULE_GUARD' }
   const jobPollStates = new WeakMap()
@@ -652,11 +799,26 @@ export function apply(ctx, config = {}) {
         info: { name: 'ToolArgsError', code: 'INVALID_ARGS' },
       }
     }
+    if (exec?.name === 'read') {
+      const aliasErr = readLineAliasError(exec.arguments)
+      if (aliasErr !== undefined) {
+        return { kind: 'deny', reason: aliasErr, info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } }
+      }
+    }
     normalizeExec(exec)
+    if (exec?.name === 'bash' && exec.parent) {
+      // 程序内不能替换返回值或中断同批其他操作，仅在外层结果里给一次建议。
+      const plan = enforceNativeInspection && ownsBash(this, exec)
+        ? planNativeBashInspection(exec.arguments, { enforceNativeInspection, expandHomePaths: exec.host === undefined }) : undefined
+      programBashFeedback.reserve(exec.parent.token, exec.callId, plan?.tool)
+    }
     const reason = reasonFor(this, exec)
     if (reason !== undefined) return { kind: 'deny', reason, info: guardInfo }
-    const native = redirectOnce(this, exec)
-    if (native) return { kind: 'deny', reason: routeReason(native), info: routeInfo }
+    const native = redirectInspection(this, exec)
+    if (native) {
+      if (!canRouteRead(exec, native)) return { kind: 'deny', reason: routeReason(native), info: routeInfo }
+      nativeReads.set(exec, { input: native.input, command: exec.arguments.command, workdir: exec.arguments.workdir, cwd: liveCwdFor(exec) })
+    }
     return next()
   }, { prepend: true })
   ctx.on('tools/execute', async function (exec, next) {
@@ -664,6 +826,15 @@ export function apply(ctx, config = {}) {
     // Final same-scope backstop if a host/external policy short-circuited pre-execute.
     const reason = reasonFor(this, exec)
     if (reason !== undefined) return { isError: true, content: [{ type: 'text', text: reason }], error: { message: reason, info: guardInfo } }
+    const planned = nativeReads.get(exec)
+    if (planned) {
+      if (planned.command !== exec.arguments.command || planned.workdir !== exec.arguments.workdir
+          || exec.host !== undefined || planned.cwd !== liveCwdFor(exec)) {
+        const message = 'File inspection context changed. Recheck the working directory and call read directly.'
+        return { isError: true, error: { message, info: routeInfo }, content: [{ type: 'text', text: message }] }
+      }
+      return nativeReadResult(exec, planned)
+    }
     if (exec?.name === 'run_code' && exec.parent === undefined) programBashFeedback.start(exec.token)
     const result = await next()
     let finalResult = result
@@ -710,6 +881,7 @@ export function apply(ctx, config = {}) {
       const cache = readCacheFor(exec.agent.session)
       if (cache) {
         cache.tick += 1
+        const routedRead = exec.name === 'bash' ? nativeReads.get(exec) : undefined
         if (WRITE_INVALIDATE_TOOLS.has(exec.name)) {
           const scope = hostScopeOf(exec)
           const rawPath = exec.arguments?.file_path ?? exec.arguments?.path
@@ -725,7 +897,7 @@ export function apply(ctx, config = {}) {
               if (key.startsWith(scopePrefix)) cache.entries.delete(key)
             }
           }
-        } else if (exec.name === 'bash') {
+        } else if (exec.name === 'bash' && !routedRead) {
           const cmd = exec.arguments?.command
           if (typeof cmd !== 'string' || !isReadOnlyBashCommand(cmd)) {
             const scopePrefix = `${hostScopeOf(exec)}|`
@@ -733,32 +905,36 @@ export function apply(ctx, config = {}) {
               if (key.startsWith(scopePrefix)) cache.entries.delete(key)
             }
           }
-        } else if (exec.name === 'read' && !Object.hasOwn(decision, 'value') && exec.parent === undefined
+        } else if ((exec.name === 'read' || routedRead) && !Object.hasOwn(decision, 'value') && exec.parent === undefined
           && (exec.rootCallId === undefined || exec.rootCallId === exec.callId)) {
           // 程序内部读到的内容可能从未 inspect；不能据此折叠模型首次可见的读取。
-          const reportedPath = typeof result?.value?.path === 'string' && result.value.path.trim().length > 0
-            ? result.value.path
-            : exec.arguments?.file_path
+          const reportedPath = routedRead
+            ? (routedRead.reportedPath || routedRead.input?.file_path)
+            : (typeof result?.value?.path === 'string' && result.value.path.trim().length > 0
+              ? result.value.path
+              : exec.arguments?.file_path)
           const abs = resolveSessionPath(exec, reportedPath)
           if (abs) {
-            const offset = exec.arguments?.offset ?? exec.arguments?.start_line ?? ''
-            const limit = exec.arguments?.limit ?? exec.arguments?.end_line ?? ''
+            const readArgs = routedRead ? routedRead.input : exec.arguments
+            const offset = readArgs?.offset ?? readArgs?.start_line ?? ''
+            const limit = readArgs?.limit ?? readArgs?.end_line ?? ''
             const key = `${hostScopeOf(exec)}|${abs}|${offset}|${limit}`
             const prev = cache.entries.get(key)
-            const bytes = Buffer.byteLength(text, 'utf8')
-            if (bytes < dedupeMinBytes || text.includes('[lean: unchanged duplicate read')) {
+            const dedupeText = routedRead && text.startsWith('[LEAN native read]\n') ? text.slice('[LEAN native read]\n'.length) : text
+            const bytes = Buffer.byteLength(dedupeText, 'utf8')
+            if (bytes < dedupeMinBytes || dedupeText.includes('[lean: unchanged duplicate read')) {
               cache.entries.delete(key)
               return decision
             }
-            const contentHash = createHash('sha256').update(text, 'utf8').digest('hex')
+            const contentHash = createHash('sha256').update(dedupeText, 'utf8').digest('hex')
             if (
               prev !== undefined
               && (cache.tick - prev.tick) <= dedupeWindow
               && prev.contentHash === contentHash
               && prev.bytes === bytes
             ) {
-              const preview = utf8Prefix(Buffer.from(text.slice(0, 1024)), 768).split('\n', 15).join('\n')
-              const notice = `${preview}\n\n... [lean: unchanged duplicate read (${bytes}B, identical content already returned ${cache.tick - prev.tick} tool call(s) ago). Reuse the copy already in context, or pass a different offset/limit to inspect another range.]`
+              const preview = utf8Prefix(Buffer.from(dedupeText.slice(0, 1024)), 768).split('\n', 15).join('\n')
+              const notice = `${routedRead ? '[LEAN native read]\n' : ''}${preview}\n\n... [lean: unchanged duplicate read (${bytes}B, identical content already returned ${cache.tick - prev.tick} tool call(s) ago). Reuse the copy already in context, or pass a different offset/limit to inspect another range.]`
               const nonText = baseContent.filter(b => !(b?.type === 'text' && typeof b.text === 'string'))
               return { ...decision, content: [{ type: 'text', text: notice }, ...nonText] }
             }
@@ -772,7 +948,9 @@ export function apply(ctx, config = {}) {
     }
 
     if (exec?.name === 'bash') {
-      if (exec.parent) programBashFeedback.observe(exec.parent.token, Object.hasOwn(decision, 'value') ? decision.value : result?.value)
+      // 透明分流到原生 read 的结果已受原生 read 行数/大小限流，不再按 Bash 12KB 上限截断落盘。
+      if (nativeReads.has(exec)) return decision
+      if (exec.parent) programBashFeedback.observe(exec.parent.token, Object.hasOwn(decision, 'value') ? decision.value : result?.value, exec.callId)
       const valueKind = result?.value?.kind
       const isBackground = valueKind === undefined
         ? /^started background job\s+\S+$/i.test(text.trim())
@@ -798,13 +976,21 @@ export function apply(ctx, config = {}) {
         blocks = [...blocks, { type: 'text', text: BASH_TTY_HINT }]
       }
       const plan = nativePlanFor(this, exec)
-      const hint = plan && !plan.input ? nativeHint(exec.agent.session, plan.tool) : undefined
+      const hint = plan && !plan.input ? nativeHint(exec.agent.session, plan.tool, exec.toolStep) : undefined
       if (hint !== undefined && !text.includes(hint)) blocks = [...blocks, { type: 'text', text: hint }]
       return blocks === baseContent ? decision : { ...decision, content: blocks }
     }
 
     if (exec?.name === 'run_code' && exec.parent === undefined && !Object.hasOwn(decision, 'value')) {
-      return programBashFeedback.finish(exec, decision, baseContent)
+      let blocks = baseContent
+      let truncated = false
+      if (maxRunCodeInlineBytes > 0) {
+        const projected = truncateContentBlocks(baseContent, maxRunCodeInlineBytes, 'dsh-runcode-out', undefined, { programHint: true })
+        truncated = projected.truncated
+        blocks = projected.blocks
+      }
+      const nextDecision = truncated ? { ...decision, content: blocks } : decision
+      return programBashFeedback.finish(exec, nextDecision, blocks)
     }
 
     let workingContent = baseContent

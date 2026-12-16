@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { apply as applyMultiEdit, applyAtomicEdits } from '../multi-edit-entry-20261214-redteam3.mjs'
-import { apply as applyTodoAnchor } from '../todo-anchor-entry-20261214-redteam3.mjs'
-import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261214-redteam3.mjs'
-import { apply as applyNormalizer, truncateBashOutput, truncateToolOutput } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
+import { apply as applyMultiEdit, applyAtomicEdits } from '../multi-edit-entry-20261214-fix4.mjs'
+import { apply as applyTodoAnchor } from '../todo-anchor-entry-20261216-opt13.mjs'
+import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261216-opt13.mjs'
+import { apply as applyNormalizer, truncateBashOutput, truncateToolOutput } from '../tool-call-normalizer-entry-20261216-opt13.mjs'
 import { loadEntryYaml } from './entry-schema.mjs'
 
 const makeSession = (id, events = []) => ({
@@ -360,7 +360,7 @@ test('exec-opt2: live lean.patch.yml wires all exec-opt2 entries and caps cleanl
   const plugins = flatten(preset.config.plugins)
 
   const bootstrap = plugins.find(r => r.id === 'tool-bootstrap')
-  assert.equal(bootstrap.name, '@local/dsh-agent-preset-lean/tool-bootstrap-entry-20261214-redteam3.mjs')
+  assert.equal(bootstrap.name, '@local/dsh-agent-preset-lean/tool-bootstrap-entry-20261216-opt13.mjs')
   assert.equal(bootstrap.config.startPromoted, true)
   assert.equal(bootstrap.config.alwaysSuppressContextSources, true)
   assert.ok(bootstrap.config.residentTools.includes('multi_edit'))
@@ -368,13 +368,16 @@ test('exec-opt2: live lean.patch.yml wires all exec-opt2 entries and caps cleanl
   assert.ok(bootstrap.config.subagentResidentTools.includes('multi_edit'))
   assert.match(bootstrap.config.executionDiscipline, /combine relevant tests and lint/i)
   assert.match(bootstrap.config.executionDiscipline, /use `run_code` for computation/i)
+  assert.match(bootstrap.config.executionDiscipline, /Promise\.all/)
   assert.ok(Buffer.byteLength(bootstrap.config.executionDiscipline, 'utf8') <= 1400, 'executionDiscipline must stay compact')
 
   const multiEdit = plugins.find(r => r.id === 'tool-multi-edit')
-  assert.equal(multiEdit.name, '@local/dsh-agent-preset-lean/multi-edit-entry-20261214-redteam3.mjs')
+  assert.equal(multiEdit.name, '@local/dsh-agent-preset-lean/multi-edit-entry-20261214-fix4.mjs')
 
   const norm = plugins.find(r => r.id === 'tool-call-normalizer')
-  assert.equal(norm.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261214-redteam3.mjs')
+  assert.equal(norm.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261216-opt13.mjs')
+  assert.equal(norm.config.enforceNativeInspection, true)
+  assert.equal(norm.config.routeNativeReads, true)
   assert.equal(norm.config.postWriteSyntaxCheck, true)
   assert.equal(norm.config.dedupeRecentReads, true)
   assert.equal(norm.config.maxBashInlineBytes, 12288)
@@ -382,7 +385,7 @@ test('exec-opt2: live lean.patch.yml wires all exec-opt2 entries and caps cleanl
   assert.equal(norm.config.maxMcpInlineBytes, 16384)
 
   const todoAnchor = plugins.find(r => r.id === 'todo-anchor')
-  assert.equal(todoAnchor.name, '@local/dsh-agent-preset-lean/todo-anchor-entry-20261214-redteam3.mjs')
+  assert.equal(todoAnchor.name, '@local/dsh-agent-preset-lean/todo-anchor-entry-20261216-opt13.mjs')
   assert.ok(todoAnchor.config.missingPlanSteps >= 10)
   assert.ok(todoAnchor.config.missingPlanMinToolCalls >= 8)
 })

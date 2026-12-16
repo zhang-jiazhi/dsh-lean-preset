@@ -17,15 +17,14 @@
  *    (never tool outputs), framed as a historical anchor superseded by newer user
  *    instructions, and fail-open on any internal error.
  */
-import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261213-redteam2'
+import { singleWork, directWrapper } from './tool-work.mjs?release=20261216-opt13'
 import { arbitrateStepNotice, clearStepNoticeSession } from './notice-bus.mjs?release=20261210-redteam'
-import { freshEvidence, foldEvidence, humanDirection, inWorkspace, splitHostPath, staleCheck, tagHostPath } from './session-evidence.mjs?release=20261214-redteam3'
+import { callIdOf, failedResult, parseArguments, receiptCommandStatus, freshEvidence, foldEvidence, humanDirection, inWorkspace, splitHostPath, confirmedStale, tagHostPath } from './session-evidence.mjs?release=20261216-opt13'
 
 export const name = 'lean-focus-drift-guard'
 export const inject = []
 
 const NOTICE_SOURCE = `plugin:${name}`
-const READONLY_SINGLE_TOOLS = new Set(['read', 'grep', 'glob', 'read_image'])
 const MAX_NOTICE_CHARS = 750
 const MAX_GOAL_CHARS = 280
 const MAX_FOLLOWUP_CHARS = 120
@@ -36,6 +35,8 @@ const DEFAULT_CONFIG = Object.freeze({
   overthinkChars: 3000,
   overthinkStreak: 2,
   serialMicroSteps: 4,
+  serialSingleCallSteps: 5,
+  serialMicroCap: 1,
   goalAnchorInterval: 20,
   cooldownSteps: 6,
   maxPerTurn: 3,
@@ -59,27 +60,7 @@ const clip = (text, max) => {
   return clean.length <= max ? clean : `${clean.slice(0, max - 3)}...`
 }
 
-const parseArgs = (raw) => {
-  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) return raw
-  if (typeof raw !== 'string') return undefined
-  try {
-    const parsed = JSON.parse(raw)
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
-  } catch {
-    return undefined
-  }
-}
 
-const isSingleReadOnlyProbe = (tcalls) => {
-  if (tcalls.length !== 1) return false
-  const tc = tcalls[0]
-  if (READONLY_SINGLE_TOOLS.has(tc?.name)) return true
-  if (tc?.name === 'bash') {
-    const args = parseArgs(tc.arguments)
-    return typeof args?.command === 'string' && isReadOnlyBashCommand(args.command)
-  }
-  return false
-}
 
 const receiptKind = (data) => {
   if (data?.source?.kind !== NOTICE_SOURCE || data.source.form !== 'notice' || typeof data.id !== 'string') return undefined
@@ -97,7 +78,12 @@ function freshState() {
     stepsSinceAnchor: 0,
     stepsSinceNotice: 999,
     overthinkStreak: 0,
+    overthinkAllExtreme: false,
+    overthinkHadMultiCall: false,
     serialMicroStreak: 0,
+    serialSingleStreak: 0,
+    pendingRunCode: null,
+    lastSerialHadRunCodeSingle: false,
     standaloneTodoCount: 0,
     warningsThisTurn: 0,
     warningsByKind: { overthink: 0, 'serial-micro': 0, 'goal-anchor': 0 },
@@ -139,7 +125,7 @@ function formatGoalSummary(state) {
   return lines.join('\n')
 }
 
-export function buildFocusNotice(kind, state, config) {
+export function buildFocusNotice(kind, state, config, isSubagent = false) {
   const todoNote = state.standaloneTodoCount >= 2
     ? ' Also: batch `todo_write` alongside a real tool call instead of spending a standalone turn on it.'
     : ''
@@ -148,17 +134,33 @@ export function buildFocusNotice(kind, state, config) {
   if (kind === 'stale-check') {
     body = `The successful check ${JSON.stringify(state.evidence.check.cmd)} predates a confirmed file edit. Do not report the current revision as verified. If relevant, verify the changed code once or state what remains unverified.`
   } else if (kind === 'overthink') {
+    const extremeThreshold = Math.max(config.overthinkChars * 3, 9000)
+    const reasonText = state.overthinkAllExtreme
+      ? `You spent ${state.overthinkStreak} consecutive steps with >${extremeThreshold}-char reasoning. Keep internal reasoning tight and decisive — stop re-checking settled facts and execute the minimal next batch directly.${todoNote}`
+      : state.overthinkHadMultiCall
+        ? `You spent ${state.overthinkStreak} consecutive steps with heavy reasoning (>${config.overthinkChars} chars, including >${extremeThreshold}-char bursts). Keep internal reasoning tight and decisive — stop speculative backtracking and execute the minimal next batch directly.${todoNote}`
+        : `You spent ${state.overthinkStreak} consecutive steps with >${config.overthinkChars}-char reasoning and <=1 action. Stop speculative backtracking: pick the cheapest decisive read-only check (batched in parallel) or apply the concrete edit now.${todoNote}`
     body = [
       `<focus-anchor trigger="overthink-breaker">`,
-      `You spent ${state.overthinkStreak} consecutive steps with >${config.overthinkChars}-char reasoning and <=1 action. Stop speculative backtracking: pick the cheapest decisive read-only check (batched in parallel) or apply the concrete edit now.${todoNote}`,
+      reasonText,
       summary,
       'Note: if a newer user message supersedes the goal above, follow the latest user instruction.',
       '</focus-anchor>',
     ].filter(Boolean).join('\n')
   } else if (kind === 'serial-micro') {
+    const mult = isSubagent ? (config.subagentMultiplier ?? 1) : 1
+    const microThreshold = Math.ceil(config.serialMicroSteps * mult)
+    const singleThreshold = Math.ceil(config.serialSingleCallSteps * mult)
+    const isMixedDrip = state.serialMicroStreak < microThreshold && state.serialSingleStreak >= singleThreshold
+    const runCodeNote = state.lastSerialHadRunCodeSingle
+      ? ' Do not wrap a single `read`/`grep`/`glob`/`bash` call inside `run_code` just to relay the result. Keep filtering and dependent steps in code.'
+      : ''
+    const lead = isMixedDrip
+      ? `You ran ${state.serialSingleStreak} consecutive single-tool steps (re-reading full context cache each step). Batch independent known targets in ONE step (≤8 native \`read\`/\`grep\`/\`glob\` or distinct-file \`edit\`/\`multi_edit\`; >8 mechanical reads or scripted probes via ONE \`run_code\` chunked 16–32).${runCodeNote}${todoNote}`
+      : `You ran ${state.serialMicroStreak} consecutive single-call read-only steps (re-reading full context cache each step). Batch known independent \`read\`/\`grep\`/\`glob\` calls together (≤8 native, or ONE \`run_code\` chunked 16–32 for >8 files) instead of serial Bash.${runCodeNote}${todoNote}`
     body = [
       `<focus-anchor trigger="parallel-batching">`,
-      `You ran ${state.serialMicroStreak} consecutive single-call read-only steps. Combine independent \`read\`/\`grep\`/\`glob\`/read-only \`bash\` checks into one parallel turn, or move straight to editing/verification once evidence is sufficient.${todoNote}`,
+      lead,
       summary,
       '</focus-anchor>',
     ].filter(Boolean).join('\n')
@@ -167,7 +169,7 @@ export function buildFocusNotice(kind, state, config) {
       `<focus-anchor trigger="periodic-goal-anchor" step="${state.stepsTotal}">`,
       'Checkpoint to prevent long-run drift (if a newer user message supersedes this, follow the latest user instruction):',
       summary,
-      `Stay focused on the concrete completion criteria; batch independent checks in parallel and stop once verified.${todoNote}`,
+      `Stay focused on the concrete completion criteria; batch independent known targets in ONE step (≤8 native; >8 via \`run_code\` chunked 16–32) instead of serial Bash, and stop once verified.${todoNote}`,
       '</focus-anchor>',
     ].filter(Boolean).join('\n')
   }
@@ -176,10 +178,13 @@ export function buildFocusNotice(kind, state, config) {
 }
 
 export function apply(ctx, rawConfig = {}) {
+  const serialMicroSteps = boundInt(rawConfig.serialMicroSteps, 2, 20, DEFAULT_CONFIG.serialMicroSteps)
   const config = {
     overthinkChars: boundInt(rawConfig.overthinkChars, 500, 30_000, DEFAULT_CONFIG.overthinkChars),
     overthinkStreak: boundInt(rawConfig.overthinkStreak, 1, 10, DEFAULT_CONFIG.overthinkStreak),
-    serialMicroSteps: boundInt(rawConfig.serialMicroSteps, 2, 20, DEFAULT_CONFIG.serialMicroSteps),
+    serialMicroSteps,
+    serialSingleCallSteps: boundInt(rawConfig.serialSingleCallSteps, 3, 20, Math.max(DEFAULT_CONFIG.serialSingleCallSteps, serialMicroSteps + 2)),
+    serialMicroCap: boundInt(rawConfig.serialMicroCap, 1, 4, DEFAULT_CONFIG.serialMicroCap),
     goalAnchorInterval: boundInt(rawConfig.goalAnchorInterval, 5, 100, DEFAULT_CONFIG.goalAnchorInterval),
     cooldownSteps: boundInt(rawConfig.cooldownSteps, 1, 50, DEFAULT_CONFIG.cooldownSteps),
     maxPerTurn: boundInt(rawConfig.maxPerTurn, 1, 5, DEFAULT_CONFIG.maxPerTurn),
@@ -200,16 +205,28 @@ export function apply(ctx, rawConfig = {}) {
     return state
   }
 
+  const resetOverthink = (state) => {
+    state.overthinkStreak = 0
+    state.overthinkAllExtreme = false
+    state.overthinkHadMultiCall = false
+  }
+
   const observe = (session, event, replay = false) => {
     const state = stateFor(session)
     const effect = foldEvidence(state.evidence, event, session.header?.cwd)
     for (const p of effect?.changes ?? []) recordModifiedFile(state, p)
-    if (state.pending?.kind === 'stale-check' && !staleCheck(state.evidence)) state.pending = null
+    if (state.pending?.kind === 'stale-check' && !confirmedStale(state.evidence)) state.pending = null
     if (event.type === 'goal/change') state.pending = null
     if (event.type === 'turn/start' || event.type === 'turn/end') {
-      if (event.type === 'turn/end') state.evidence.check = null
+      if (event.type === 'turn/end') {
+        state.evidence.check = null
+        state.evidence.checks.clear()
+      }
       state.warningsThisTurn = 0
       state.warningsByKind = { overthink: 0, 'serial-micro': 0, 'goal-anchor': 0 }
+      state.singleId = undefined
+      state.pendingRunCode = null
+      state.lastSerialHadRunCodeSingle = false
       state.pending = null
       state.injected = false
       return
@@ -218,11 +235,47 @@ export function apply(ctx, rawConfig = {}) {
       if (event.data?.error !== undefined) return
       // Compaction carries its own deterministic state ledger; reset drift counters cleanly.
       state.stepsSinceAnchor = 0
-      state.overthinkStreak = 0
+      resetOverthink(state)
       state.serialMicroStreak = 0
+      state.serialSingleStreak = 0
+      state.pendingRunCode = null
+      state.lastSerialHadRunCodeSingle = false
       state.stepsSinceNotice = 0
       state.pending = null
       state.injected = false
+      return
+    }
+    if (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch') {
+      const pending = state.pendingRunCode
+      const d = event.data
+      if (!pending || d?.parentCallId !== pending.callId) return
+      if (event.type === 'tool/ptc-dispatch-start') {
+        pending.count++
+        pending.child = d
+      } else if (failedResult(d) || (d.name === 'bash' && d.meta?.leanBash && receiptCommandStatus(d) !== 'ok')) {
+        pending.failed = true
+      }
+      return
+    }
+    if (event.type === 'tool/result') {
+      const pending = state.pendingRunCode
+      const id = callIdOf(event.data)
+      if (pending && id === pending.callId) {
+        state.pendingRunCode = null
+        if (pending.count === 1 && !pending.failed && !failedResult(event.data)
+            && directWrapper(pending.code, pending.child)) {
+          const kind = singleWork(pending.child)
+          if (kind) {
+            state.serialSingleStreak = pending.priorSingleStreak + 1
+            state.serialMicroStreak = kind === 'read' ? pending.priorMicroStreak + 1 : 0
+            state.lastSerialHadRunCodeSingle = true
+          }
+        }
+      } else if (id && id === state.singleId && (failedResult(event.data)
+          || (event.data?.meta?.leanBash && receiptCommandStatus(event.data) !== 'ok'))) {
+        state.serialSingleStreak = state.serialMicroStreak = 0
+        state.lastSerialHadRunCodeSingle = false
+      }
       return
     }
     if (event.type === 'user/message') {
@@ -232,8 +285,8 @@ export function apply(ctx, rawConfig = {}) {
         state.warningsThisTurn += 1
         state.warningsByKind[kind] = (state.warningsByKind[kind] ?? 0) + 1
         state.stepsSinceNotice = 0
-        if (kind === 'overthink') state.overthinkStreak = 0
-        else if (kind === 'serial-micro') state.serialMicroStreak = 0
+        if (kind === 'overthink') resetOverthink(state)
+        else if (kind === 'serial-micro') { state.serialMicroStreak = 0; state.serialSingleStreak = 0; state.lastSerialHadRunCodeSingle = false }
         else if (kind === 'goal-anchor') state.stepsSinceAnchor = 0
         else if (kind === 'stale-check') state.warnedCheck = state.evidence.check?.id
         if (state.standaloneTodoCount >= 2) state.standaloneTodoCount = 0
@@ -254,6 +307,9 @@ export function apply(ctx, rawConfig = {}) {
         state.stepsSinceAnchor = 0
         state.overthinkStreak = 0
         state.serialMicroStreak = 0
+        state.serialSingleStreak = 0
+        state.pendingRunCode = null
+        state.lastSerialHadRunCodeSingle = false
       }
       return
     }
@@ -266,21 +322,42 @@ export function apply(ctx, rawConfig = {}) {
         if (block?.type === 'reasoning' && typeof block.text === 'string') rChars += block.text.length
         if (block?.type === 'tool-call') tcalls.push(block)
       }
+      state.pendingRunCode = null
       // Pure final-answer step (0 tool calls) resets execution streaks.
       if (tcalls.length === 0) {
-        state.overthinkStreak = 0
+        resetOverthink(state)
         state.serialMicroStreak = 0
+        state.serialSingleStreak = 0
+        state.lastSerialHadRunCodeSingle = false
         return
       }
       state.stepsTotal += 1
       state.stepsSinceAnchor += 1
       state.stepsSinceNotice += 1
 
-      if (rChars >= config.overthinkChars && tcalls.length <= 1) state.overthinkStreak += 1
-      else state.overthinkStreak = 0
+      const extremeOverthinkChars = Math.max(config.overthinkChars * 3, 9000)
+      const isExtreme = rChars >= extremeOverthinkChars
+      if (isExtreme || (rChars >= config.overthinkChars && tcalls.length <= 1)) {
+        const starting = state.overthinkStreak === 0
+        state.overthinkStreak += 1
+        state.overthinkAllExtreme = starting ? isExtreme : (state.overthinkAllExtreme && isExtreme)
+        state.overthinkHadMultiCall = starting ? (tcalls.length > 1) : (state.overthinkHadMultiCall || tcalls.length > 1)
+      } else {
+        resetOverthink(state)
+      }
 
-      if (isSingleReadOnlyProbe(tcalls)) state.serialMicroStreak += 1
-      else state.serialMicroStreak = 0
+      const single = tcalls.length === 1 ? tcalls[0] : undefined
+      state.singleId = single?.id
+      if (single?.name === 'run_code' && single.id) {
+        state.pendingRunCode = {
+          callId: single.id, code: parseArguments(single.arguments)?.code, count: 0,
+          priorSingleStreak: state.serialSingleStreak, priorMicroStreak: state.serialMicroStreak,
+        }
+      }
+      const kind = singleWork(single)
+      state.serialMicroStreak = kind === 'read' ? state.serialMicroStreak + 1 : 0
+      state.serialSingleStreak = kind ? state.serialSingleStreak + 1 : 0
+      if (!kind) state.lastSerialHadRunCodeSingle = false
 
       if (tcalls.length === 1 && tcalls[0].name === 'todo_write') state.standaloneTodoCount += 1
 
@@ -298,16 +375,18 @@ export function apply(ctx, rawConfig = {}) {
     return state
   }
 
-  const canFireKind = (state, kind) => (state.warningsByKind[kind] ?? 0) < (KIND_CAPS_PER_TURN[kind] ?? 1)
+  const capForKind = (kind) => kind === 'serial-micro' ? config.serialMicroCap : (KIND_CAPS_PER_TURN[kind] ?? 1)
+  const canFireKind = (state, kind) => (state.warningsByKind[kind] ?? 0) < capForKind(kind)
 
   const pickTrigger = (state, isSubagent) => {
     if (state.warningsThisTurn >= config.maxPerTurn) return undefined
     if (state.stepsSinceNotice < config.cooldownSteps) return undefined
-    if (canFireKind(state, 'stale-check') && staleCheck(state.evidence) && state.warnedCheck !== state.evidence.check.id) return 'stale-check'
+    if (canFireKind(state, 'stale-check') && confirmedStale(state.evidence) && state.warnedCheck !== state.evidence.check.id) return 'stale-check'
     const mult = isSubagent ? config.subagentMultiplier : 1
     if (canFireKind(state, 'overthink') && state.overthinkStreak >= Math.ceil(config.overthinkStreak * mult)) return 'overthink'
     if (canFireKind(state, 'serial-micro') && state.serialMicroStreak >= Math.ceil(config.serialMicroSteps * mult)) return 'serial-micro'
     if (canFireKind(state, 'goal-anchor') && (state.evidence.goal || state.originalGoal) && state.stepsSinceAnchor >= Math.ceil(config.goalAnchorInterval * mult)) return 'goal-anchor'
+    if (canFireKind(state, 'serial-micro') && state.serialSingleStreak >= Math.ceil(config.serialSingleCallSteps * mult)) return 'serial-micro'
     return undefined
   }
 
@@ -339,7 +418,7 @@ export function apply(ctx, rawConfig = {}) {
           state.pending = {
             id: `lean-focus-${kind}-${String(step)}-${++counter}`,
             kind,
-            text: buildFocusNotice(kind, state, config),
+            text: buildFocusNotice(kind, state, config, isSubagent),
           }
         }
       }

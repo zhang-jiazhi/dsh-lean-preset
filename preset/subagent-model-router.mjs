@@ -146,12 +146,16 @@ const MUTATING_OR_DEEP_TASK_RE = /(?:\b(?:edit|write|modify|fix|implement|refact
 /** Conservative classifier: true only for explicitly read-only exploration subagents. */
 export function isReadOnlySubagentTask(args) {
   if (!args || typeof args !== 'object') return false
-  if (args.sandbox === 'read-only' || args.mode === 'read-only') return true
+  const sandboxReadOnly = args.sandbox === 'read-only' || args.mode === 'read-only'
   const text = [args.description, args.prompt].filter(v => typeof v === 'string' && v.length > 0).join('\n')
+  // 深度审查/审计即使跑在只读沙箱里也需要完整推理，不能当成简单探索任务。
+  if (text) {
+    const stripped = text.replace(NEGATED_WRITE_RE, ' ')
+    if (MUTATING_OR_DEEP_TASK_RE.test(stripped)) return false
+  }
+  if (sandboxReadOnly) return true
   if (!text) return false
-  if (!READONLY_TASK_HINT_RE.test(text)) return false
-  const stripped = text.replace(NEGATED_WRITE_RE, ' ')
-  return !MUTATING_OR_DEEP_TASK_RE.test(stripped)
+  return READONLY_TASK_HINT_RE.test(text)
 }
 
 /** Cap a requested reasoning effort downward along EFFORT_LADDER (never raises). */
@@ -815,6 +819,8 @@ export class RouteHealthTracker {
         waiters: 0,
         promise: null,
       }
+      // 必须在启动探测前登记：同步抛错时 finally 会立即执行，事后登记会留下永久失败记录。
+      this.preflightInFlight.set(key, flight)
 
       flight.promise = (async () => {
         try {
@@ -866,7 +872,6 @@ export class RouteHealthTracker {
 
       // Prevent unhandled rejection if every caller aborts before settlement.
       flight.promise.catch(() => {})
-      this.preflightInFlight.set(key, flight)
     }
 
     flight.waiters += 1
@@ -1157,6 +1162,7 @@ export function apply(ctx, rawConfig = {}) {
         stepStartedAt: undefined,
         armedFailover: undefined,
         readyFailover: undefined,
+        recordedFailure: false,
       }
       childStates.set(agentId, state)
     }
@@ -1239,9 +1245,9 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
     const hasLiveDefault = Object.hasOwn(live, 'defaultReasoningEffort')
-    const livePriority = Array.isArray(live.priorityOrder) && live.priorityOrder.length > 0
-      ? live.priorityOrder
-      : config.priorityOrder
+    const hasLivePriority = Object.hasOwn(live, 'priorityOrder') && Array.isArray(live.priorityOrder)
+    // 实时策略显式给出空数组时表示清空优先级，不能退回静态列表并盖掉实时 modelReasoningEfforts。
+    const livePriority = hasLivePriority ? live.priorityOrder : config.priorityOrder
     return {
       priorityOrder: livePriority,
       modelReasoningEfforts: mergedEfforts,
@@ -1250,7 +1256,7 @@ export function apply(ctx, rawConfig = {}) {
         : config.defaultReasoningEffort,
       overrideDefaultPriority: typeof live.overrideDefaultPriority === 'boolean'
         ? live.overrideDefaultPriority
-        : (Array.isArray(live.priorityOrder) && live.priorityOrder.length > 0 ? true : config.overrideDefaultPriority),
+        : (hasLivePriority ? live.priorityOrder.length > 0 : config.overrideDefaultPriority),
     }
   }
 
@@ -1507,6 +1513,8 @@ export function apply(ctx, rawConfig = {}) {
     const sms = typeof ctx.get === 'function' ? ctx.get('subagentModelSelection') : undefined
     const policy = effectivePolicy()
     const chain = readLiveChain(sms, policy.priorityOrder, policy.overrideDefaultPriority)
+    // Cold resume without a spawn ticket still allows failover when the restored route
+    // belongs to the router's managed chain; externally pinned routes outside allowedKeys stay pinned.
     const isExternallyPinned = selectedKey !== undefined && (
       source === 'resume'
         ? (selectedKey !== parentKey && selectedKey !== chain.defaultKey && !chain.allowedKeys.has(selectedKey))
@@ -1557,8 +1565,9 @@ export function apply(ctx, rawConfig = {}) {
     const currentRoute = currentRouteOf(agent, provider)
     const ts = config.now()
 
-    if (classification.eligible && currentRoute) {
+    if (classification.eligible && currentRoute && state.recordedFailure !== true) {
       health.recordFailure(currentRoute, classification, ts)
+      state.recordedFailure = true
     }
 
     if (
@@ -1655,6 +1664,7 @@ export function apply(ctx, rawConfig = {}) {
       if (source?.provider && source?.model) state.triedKeys.add(routeKey(source))
       state.armedFailover = undefined
       state.readyFailover = undefined
+      state.recordedFailure = false
       return
     }
 
@@ -1662,6 +1672,7 @@ export function apply(ctx, rawConfig = {}) {
     if (event.data?.reason?.kind !== 'error') {
       state.armedFailover = undefined
       state.readyFailover = undefined
+      state.recordedFailure = false
       state.uncommittedClaimed.length = 0
       return
     }
@@ -1669,8 +1680,13 @@ export function apply(ctx, rawConfig = {}) {
     if (state.armedFailover !== undefined) {
       state.readyFailover = state.armedFailover
       state.armedFailover = undefined
+      state.recordedFailure = false
       return
     }
+
+    // request-error 已记过同一次失败时只推进 failover，不重复累计冷却。
+    const alreadyRecordedFailure = state.recordedFailure === true
+    state.recordedFailure = false
 
     // Fallback path for errors thrown before `agent/request-error` (e.g. prepareRequest / preStep failure).
     if (state.explicit || state.closed || state.failovers >= config.maxFailoversPerChild) return
@@ -1685,7 +1701,7 @@ export function apply(ctx, rawConfig = {}) {
     const currentRoute = currentRouteOf(agent)
     const ts = config.now()
     if (currentRoute) {
-      health.recordFailure(currentRoute, classification, ts)
+      if (!alreadyRecordedFailure) health.recordFailure(currentRoute, classification, ts)
       state.triedKeys.add(routeKey(currentRoute))
     }
 
@@ -1717,7 +1733,12 @@ export function apply(ctx, rawConfig = {}) {
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle' || !agent) return
     const state = childStates.get(agent.id)
-    if (!state?.readyFailover) return
+    if (!state) return
+    if (!state.readyFailover) {
+      // 本轮未触发 failover 就已结算回 idle，立即清理未提交认领记录，防止僵尸消息在下一轮 failover 时复活。
+      state.uncommittedClaimed.length = 0
+      return
+    }
 
     const plan = state.readyFailover
     state.readyFailover = undefined
@@ -1738,7 +1759,6 @@ export function apply(ctx, rawConfig = {}) {
     const lostMessages = state.uncommittedClaimed.filter(m =>
       (!nonEmpty(m?.id) || (!committedIds.has(m.id) && !alreadyQueuedIds.has(m.id))),
     )
-    state.uncommittedClaimed.length = 0
 
     const hasReturnedQueuedTask = queuedMessages.some(m => m?.source?.kind !== 'runtime-context')
     const hasTask = sessionHasCommittedTask(agent.session)
@@ -1797,17 +1817,36 @@ export function apply(ctx, rawConfig = {}) {
       }),
     })
 
+    const nextKey = routeKey(plan.nextRoute)
+    const hadNextKey = state.triedKeys.has(nextKey)
+    const savedUncommitted = state.uncommittedClaimed.splice(0)
     state.failovers += 1
-    state.triedKeys.add(routeKey(plan.nextRoute))
+    state.triedKeys.add(nextKey)
+    let modelSwitched = false
     try {
       agent.model.select({
         provider: plan.nextRoute.provider,
         model: plan.nextRoute.model,
         ...(plan.nextEffort === undefined ? {} : { reasoningEffort: plan.nextEffort }),
       })
+      modelSwitched = true
       agent.steer(message)
       ctx.logger?.info?.(`${name}: subagent "${agent.id}" switched ${fromLabel} → ${toLabel} (failover #${state.failovers})`)
     } catch (error) {
+      state.failovers -= 1
+      let rolledBackModel = false
+      if (modelSwitched && plan.fromRoute) {
+        try {
+          agent.model.select({
+            provider: plan.fromRoute.provider,
+            model: plan.fromRoute.model,
+          })
+          rolledBackModel = true
+        } catch { /* 无法回退已持久化模型切换时保留 nextKey 于 triedKeys */ }
+      }
+      if ((!modelSwitched || rolledBackModel) && !hadNextKey) state.triedKeys.delete(nextKey)
+      // 切换或投递同步失败时恢复原消息，以便后续 failover 重新投递；不误清 steer 内新认领的消息。
+      if (savedUncommitted.length > 0) state.uncommittedClaimed.unshift(...savedUncommitted)
       ctx.logger?.warn?.(`${name}: subagent "${agent.id}" failover switch to ${toLabel} failed: ${String(error)}`)
     }
   })

@@ -48,6 +48,9 @@ function makeSkillFixture(config = {}, extraTools = new Map()) {
   const skillsList = [
     { name: 'pdf', description: 'Read, create, or review PDF files with Poppler and pdfplumber.', content: 'PDF_WORKFLOW_BODY', invocation: { modelInvocable: true, userInvocable: true } },
     { name: 'boost', description: '复杂竞态、疑难回归、高风险跨层改动；按需深度工程复核。', content: 'BOOST_WORKFLOW_BODY', invocation: { modelInvocable: true, userInvocable: true } },
+    { name: 'code-review', description: 'Structured code review workflow.', content: 'CODE_REVIEW_BODY', invocation: { modelInvocable: true, userInvocable: true } },
+    { name: 'deep-research', description: 'Multi-source deep research workflow.', content: 'DEEP_RESEARCH_BODY', invocation: { modelInvocable: true, userInvocable: true } },
+    { name: 'systematic-debugging', description: 'Systematic root-cause debugging.', content: 'SYS_DEBUG_BODY', invocation: { modelInvocable: true, userInvocable: true } },
     { name: 'reverse-engineer-anything', description: 'Native binary/APK/Electron reversing via REA MCP.', content: 'REA_WORKFLOW_BODY', invocation: { modelInvocable: true, userInvocable: true } },
     { name: 'wb-senior-developer', description: 'WorkBuddy senior developer expert persona.', content: 'WB_DEV_BODY', invocation: { modelInvocable: true, userInvocable: true } },
     { name: 'user-only-skill', description: 'Manual slash-only workflow.', content: 'USER_ONLY_BODY', invocation: { modelInvocable: false, userInvocable: true } },
@@ -382,19 +385,19 @@ test('opt11: live lean.patch.yml mounts all opt11 entries and configurations cle
   assert.ok(![...bootstrap.config.bootstrapTools, ...bootstrap.config.residentTools, ...bootstrap.config.subagentResidentTools].includes('skill_search'))
 
   const skillRow = plugins.find(r => r.id === 'skill-search')
-  assert.equal(skillRow.name, '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261214-redteam3.mjs')
+  assert.equal(skillRow.name, '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261216-routing.mjs')
   assert.equal(skillRow.config.injectCapabilityManifest, true)
   assert.equal(skillRow.config.restoreSlashGesture, true)
   assert.equal(skillRow.config.skillIntentNudge, true)
 
   const ruleRow = plugins.find(r => r.id === 'rule-search')
-  assert.equal(ruleRow.name, '@local/dsh-agent-preset-lean/rules-hybrid-entry-20261214-redteam3.mjs')
+  assert.equal(ruleRow.name, '@local/dsh-agent-preset-lean/rules-hybrid-entry-20261215-redteam4.mjs')
   assert.equal(ruleRow.config.mode, 'full')
   assert.equal(ruleRow.config.mandatoryFraming, true)
   assert.equal(ruleRow.config.inlineProjectRulesMaxBytes, 8192)
 
   const normRow = plugins.find(r => r.id === 'tool-call-normalizer')
-  assert.equal(normRow.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261214-redteam3.mjs')
+  assert.equal(normRow.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261216-opt13.mjs')
   assert.equal(normRow.config.guardPipefailHead, true)
   assert.equal(normRow.config.guardUnrequestedGitWrite, true)
   assert.equal(normRow.config.postWriteSyntaxCheck, true)
@@ -405,5 +408,51 @@ test('opt11: live lean.patch.yml mounts all opt11 entries and configurations cle
   assert.equal(normRow.config.maxMcpInlineBytes, 16384)
 
   const gwRow = plugins.find(r => r.id === 'tool-gateway')
-  assert.equal(gwRow.name, '@local/dsh-agent-preset-lean/tool-gateway-entry-20261214-redteam3.mjs')
+  assert.equal(gwRow.name, '@local/dsh-agent-preset-lean/tool-gateway-entry-20261215-redteam4.mjs')
+
+  const webRow = plugins.find(r => r.id === 'tool-web')
+  assert.equal(webRow.config.search, true)
+  assert.ok(bootstrap.config.residentTools.includes('web_search'))
+  assert.ok(bootstrap.config.residentTools.includes('tavily_search'))
+})
+
+test('20261215-opt1: expanded skill triggers (code-review/deep-research/systematic-debugging) and workflow orchestration trigger fire accurately', async () => {
+  const extraTools = new Map([
+    ['workflow', { definition: { name: 'workflow' } }],
+    ['ralph', { definition: { name: 'ralph' } }],
+  ])
+  const f = makeSkillFixture({ injectCapabilityManifest: false, restoreSlashGesture: true, skillIntentNudge: true }, extraTools)
+
+  const review = await f.runPreStep({ session: makeMockSession('nudge-review') }, [{
+    role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我做一次代码审查，检查这个 PR 的改动' }],
+  }])
+  assert.equal(review.messages.length, 1)
+  assert.match(textOf(review.messages), /skill_load\(\{"name":"code-review"\}\)/)
+
+  const research = await f.runPreStep({ session: makeMockSession('nudge-research') }, [{
+    role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '做一次深度调研对比这两个框架的性能' }],
+  }])
+  assert.equal(research.messages.length, 1)
+  assert.match(textOf(research.messages), /skill_load\(\{"name":"deep-research"\}\)/)
+
+  const debug = await f.runPreStep({ session: makeMockSession('nudge-debug') }, [{
+    role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '这个本地脚本反复报错，帮我排查一下故障' }],
+  }])
+  assert.equal(debug.messages.length, 1)
+  assert.match(textOf(debug.messages), /skill_load\(\{"name":"systematic-debugging"\}\)/)
+
+  const wf = await f.runPreStep({ session: makeMockSession('nudge-workflow') }, [{
+    role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我编排一个多阶段工作流，对多个模块并行检查并汇总结果' }],
+  }])
+  assert.equal(wf.messages.length, 1)
+  assert.equal(wf.messages[0].source.domain, 'workflow-orchestration')
+  assert.match(textOf(wf.messages), /tool_gateway\(\{"action":"describe","names":\["workflow"\]\}\)/)
+  assert.doesNotMatch(textOf(wf.messages), /"ralph"/)
+
+  const ralph = await f.runPreStep({ session: makeMockSession('nudge-ralph') }, [{
+    role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '用 ralph 持续迭代直到全部单测通过' }],
+  }])
+  assert.equal(ralph.messages.length, 1)
+  assert.equal(ralph.messages[0].source.domain, 'workflow-orchestration')
+  assert.match(textOf(ralph.messages), /tool_gateway\(\{"action":"describe","names":\["ralph"\]\}\)/)
 })

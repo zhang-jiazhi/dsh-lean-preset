@@ -150,14 +150,18 @@ export function apply(ctx, config) {
       }
       let stdout = ''
       let stderr = ''
+      let captureCapped = false
       try {
         stdout = handle.collected.stdout.readFrom(0).text
         stderr = handle.collected.stderr.readFrom(0).text
+        const nearCap = bytes => bytes >= maxOutputBytes - 8
+        captureCapped = nearCap(Buffer.byteLength(stdout, 'utf8')) || nearCap(Buffer.byteLength(stderr, 'utf8'))
       } catch {
         // Collected readers may be unavailable on some backends; tolerate.
       }
       const text = [stdout, stderr].filter((part) => part.length > 0).join('\n')
-      const tail = text.length > 0 ? text : `exit code: ${outcome.exitCode} (no output)`
+      const capNote = captureCapped ? `\n[output capped at ${String(maxOutputBytes)} bytes per stream; later output was discarded]` : ''
+      const tail = (text.length > 0 ? text : `exit code: ${outcome.exitCode} (no output)`) + capNote
       if (timedOut) {
         return { text: `${tail}\n[timeout: command timed out after ${String(timeoutMs)} ms]` }
       }

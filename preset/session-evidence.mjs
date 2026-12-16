@@ -1,5 +1,6 @@
 import path from 'node:path'
-import { commandStatus } from './bash-command-outcome.mjs?release=20261214-redteam3'
+import { commandStatus } from './bash-command-outcome.mjs?release=20261216-redteam5'
+import { isReadOnlyBashCommand } from './bash-readonly-check.mjs?release=20261216-netpar'
 
 const reads = new Set(['read', 'read_image'])
 const writes = new Set(['edit', 'multi_edit', 'write'])
@@ -48,9 +49,42 @@ export function inWorkspace(p, cwd) {
   return !rel || rel === '..' || rel.startsWith(`..${fs.sep}`) || fs.isAbsolute(rel) ? '' : rel.split(fs.sep).join('/')
 }
 
-// 只把简单、可辨认的验证命令用于时效提醒，不把任意脚本或组合命令猜成测试。
-export const isCheck = cmd => typeof cmd === 'string' && !/[\n\r;&|<>`$()]/.test(cmd) && /^(?:npm (?:run )?(?:test|build|lint|typecheck)|(?:pnpm|yarn|bun) (?:run )?(?:test|build|lint|typecheck)|(?:node --test|pytest|python3? -m pytest|cargo (?:test|check)|go test))(?=\s|$)/u.test(cmd.trim())
-export const freshEvidence = () => ({ cwd: undefined, host: null, goal: '', pending: new Map(), nested: new Map(), revision: 0, check: null })
+// 单独核验每个简单命令。无法确认的脚本只产生可能写入的证据。
+const simpleCheck = cmd => typeof cmd === 'string' && !/[\n\r;&|<>`$()]/.test(cmd) && /^(?:npm (?:run )?(?:test|build|lint|typecheck)|(?:pnpm|yarn|bun) (?:run )?(?:test|build|lint|typecheck)|(?:node --test|pytest|python3? -m pytest|cargo (?:test|check)|go test))(?=\s|$)/u.test(cmd.trim())
+export const isCheck = cmd => typeof cmd === 'string' && cmd.split('&&').every(simpleCheck)
+export const freshEvidence = () => ({
+  cwd: undefined, host: null, goal: '', pending: new Map(), nested: new Map(),
+  revision: 0, check: null, checks: new Map(),
+})
+
+function startCheck(s, id, args) {
+  const cwd = evidencePath(args.workdir || '.', s.cwd)
+  const check = { id, cwd, cmd: args.command.trim().slice(0, 100), revision: s.revision, status: 'pending' }
+  s.checks.delete(cwd)
+  s.checks.set(cwd, check)
+  if (s.checks.size > 16) s.checks.delete(s.checks.keys().next().value)
+  s.check = check
+  return check
+}
+
+// revision 继续使可能失效的工作集保守过期。只有路径匹配的写入回执才能断言检查后文件有改动。
+function changed(s, cwd, paths) {
+  s.revision++
+  for (const check of s.checks.values()) {
+    const scope = check.cwd
+    if (paths?.length) {
+      if (!scope || scope === '.' || paths.some(p => inWorkspace(splitHostPath(p).path, scope))) check.change = 'confirmed'
+    } else if (!scope || !cwd || scope === cwd || inWorkspace(cwd, scope) || inWorkspace(scope, cwd)) {
+      check.change ??= 'possible'
+    }
+  }
+}
+
+const confirmed = check => check.status === 'ok' && check.change === 'confirmed'
+function selectCheck(s) {
+  const checks = [...s.checks.values()]
+  s.check = checks.findLast(confirmed) ?? checks.at(-1) ?? null
+}
 export function tagHostPath(canonical, host) {
   if (!canonical) return ''
   return host ? `[host:${host}] ${canonical}` : canonical
@@ -60,7 +94,8 @@ export function splitHostPath(value) {
   const m = /^\[host:([^\]]+)\] ([\s\S]+)$/.exec(value)
   return m ? { host: m[1], path: m[2] } : { host: null, path: value }
 }
-export const staleCheck = s => s.check?.status === 'ok' && s.check.revision < s.revision
+export const staleCheck = s => s.check?.status === 'ok' && s.check.change !== undefined
+export const confirmedStale = s => !!s.check && confirmed(s.check)
 
 export const receiptCommandStatus = d => d?.meta?.leanDispatchOutcome === 'unknown' ? 'unknown' : commandStatus(failedResult(d), d?.meta?.leanBash)
 
@@ -69,7 +104,7 @@ export function evidenceEvent(s, event) {
   const start = event?.type === 'tool/ptc-dispatch-start'
   if (!start && event?.type !== 'tool/ptc-dispatch') return event
   const d = event.data ?? {}, { name, parentCallId, subCallId } = d
-  if (!(reads.has(name) || writes.has(name) || ['apply_patch','bash','todo_write'].includes(name))) return
+  if (!(reads.has(name) || writes.has(name) || ['apply_patch','bash','todo_write','ssh'].includes(name))) return
   if (typeof parentCallId !== 'string' || !parentCallId || typeof subCallId !== 'string' || !subCallId) return
   const callId = `ptc:${JSON.stringify([parentCallId,subCallId])}`
   if (start) {
@@ -94,6 +129,7 @@ export function foldEvidence(s, event, initialCwd) {
     s.host = nextHost
     s.cwd = nextCwd
     s.check = null
+    s.checks.clear()
     return
   }
   if (type === 'goal/change' && d.kind === type && d.version === 1) {
@@ -103,23 +139,55 @@ export function foldEvidence(s, event, initialCwd) {
   if (type === 'turn/end') { s.pending.clear(); s.nested.clear(); return }
   if (type === 'tool/call') {
     const { name, callId } = d
-    if (typeof callId !== 'string' || !callId || !(reads.has(name) || writes.has(name) || name === 'apply_patch' || name === 'bash')) return
+    if (typeof callId !== 'string' || !callId || !(reads.has(name) || writes.has(name) || name === 'apply_patch' || name === 'bash' || name === 'ssh')) return
     const args = parseArguments(d.arguments)
-    if (name === 'bash' && !isCheck(args?.command)) return
+    const checkCommand = name === 'bash' && isCheck(args?.command)
+    // 检查与查询不直接推进修改计数。
+    if (name === 'bash') {
+      if (!checkCommand && isReadOnlyBashCommand(args?.command)) return
+    } else if (name === 'ssh' && args?.shell !== 'powershell' && isReadOnlyBashCommand(args?.script)) return
     const { read, modified } = pathsOfCall(name, args)
-    const request = { name, cwd: s.cwd, host: s.host ?? null, read, modified, revision: s.revision }
-    if (name === 'bash') s.check = { id: callId, cmd: args.command.trim().slice(0, 100), revision: s.revision, status: 'pending' }
+    const request = {
+      name, cwd: s.cwd, host: s.host ?? null, read, modified, revision: s.revision,
+      mutates: name === 'bash' ? !checkCommand : name === 'ssh',
+      targetHost: name === 'ssh' && typeof args?.host === 'string' ? args.host.trim() : undefined,
+    }
+    if (checkCommand) request.check = startCheck(s, callId, args)
+    if (name === 'bash') request.workdir = evidencePath(args?.workdir || '.', s.cwd)
     s.pending.set(callId, request)
     return
   }
   if (type !== 'tool/result') return
   const id = callIdOf(d), request = s.pending.get(id)
-  if (!request) return
+  if (!request) {
+    // 透明分流到原生 read 的只读 Bash 不进 s.pending，但通过结构化 leanNativeRead 元信息回填读证据与压缩工作集。
+    const routedPath = d.meta?.leanNativeRead?.path
+    const failed = failedResult(d)
+    const ok = !failed && (d.isError === false || d.message?.isError === false || d.message?.role === 'tool')
+    if (typeof routedPath === 'string' && routedPath && ok) {
+      const host = s.host ?? null
+      const canonical = [tagHostPath(evidencePath(routedPath, s.cwd), host)].filter(Boolean)
+      if (canonical.length) {
+        return { id, name: 'read', cwd: s.cwd, host, read: canonical, changes: [], attempted: [], revision: s.revision, nested: event.nested === true }
+      }
+    }
+    return
+  }
   s.pending.delete(id)
   const failed = failedResult(d), meta = d.meta ?? {}, { name, cwd, host = null } = request
   const success = !failed && (d.isError === false || d.message?.isError === false || d.message?.role === 'tool')
   if (name === 'bash') {
-    if (s.check?.id === id) s.check.status = receiptCommandStatus(d)
+    const status = receiptCommandStatus(d)
+    if (request.check) request.check.status = status
+    if (status === 'ok' && request.mutates && !meta.leanNativeRead) changed(s, request.workdir)
+    selectCheck(s)
+    return
+  }
+  if (name === 'ssh') {
+    const sshMeta = meta.leanSsh
+    const sshOk = success && sshMeta && sshMeta.exitCode === 0 && !sshMeta.timedOut && !sshMeta.aborted && !sshMeta.signal
+    const targetHost = (typeof sshMeta?.host === 'string' && sshMeta.host) || request.targetHost
+    if (sshOk && request.mutates && host !== null && targetHost === host) changed(s, cwd)
     return
   }
   let modified = []
@@ -133,7 +201,10 @@ export function foldEvidence(s, event, initialCwd) {
   }
   const canonical = paths => [...new Set(paths.map(p => tagHostPath(evidencePath(p, cwd), host)).filter(Boolean))]
   const changes = canonical(modified)
-  if (changes.length) s.revision++
+  if (changes.length) {
+    changed(s, cwd, changes)
+    selectCheck(s)
+  }
   const read = reads.has(name) && success ? canonical(typeof meta.path === 'string' ? [meta.path] : request.read) : []
   return { id, name, cwd, host, read, changes, attempted: canonical(request.modified), revision: request.revision, nested: event.nested === true }
 }

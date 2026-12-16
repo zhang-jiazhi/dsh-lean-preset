@@ -4,10 +4,10 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtemp, writeFile, readFile, mkdir, rm, realpath } from 'node:fs/promises'
 import { runtime, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from './runtime-helper.mjs'
-import * as multi from '../multi-edit-entry-20261214-redteam3.mjs'
-import * as fsTools from '../tool-fs-context-entry-20261213-redteam2.mjs'
-import { apply as rules } from '../rules-hybrid-entry-20261214-redteam3.mjs'
-import { apply as ledger } from '../compaction-file-ledger-entry-20261214-redteam3.mjs'
+import * as multi from '../multi-edit-entry-20261214-fix4.mjs'
+import * as fsTools from '../tool-fs-context-entry-20261214-fix4.mjs'
+import { apply as rules } from '../rules-hybrid-entry-20261215-redteam4.mjs'
+import { apply as ledger } from '../compaction-file-ledger-entry-20261216-opt13.mjs'
 
 test('multi_edit follows the same live working directory as native read', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'lean-live-edit-')))

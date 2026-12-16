@@ -42,6 +42,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -214,14 +215,48 @@ export function parseEvents(text) {
  * Everything the metrics need from a header, computed once. Kept separate so a
  * compacted event can carry the derived values instead of the full schemas.
  */
-export function headerDerived(tools) {
+const headerSystemHash = system => (typeof system === 'string' && system.length > 0
+  ? createHash('sha256').update(system, 'utf8').digest('hex').slice(0, 16)
+  : '')
+
+const headerConfigSig = cfg => {
+  if (!isObject(cfg)) return ''
+  return JSON.stringify({
+    provider: asString(cfg.provider),
+    model: asString(cfg.model),
+    reasoningEffort: asString(cfg.reasoningEffort ?? cfg.reasoning_effort ?? cfg.effort),
+    maxTokens: Number.isFinite(cfg.maxTokens) ? cfg.maxTokens : null,
+    temperature: Number.isFinite(cfg.temperature) ? cfg.temperature : null,
+  })
+}
+
+export function headerDerived(tools, header = null) {
   const names = tools.map(tool => asString(tool?.name)).filter(Boolean)
   return {
     toolNames: names.slice().sort(),
     signature: signatureOf(tools),
     schemaChars: schemaCharsOf(tools),
     schemaCharsByTool: toolSchemaChars(tools),
+    systemHash: headerSystemHash(header?.system),
+    toolHash: headerSystemHash(JSON.stringify(tools)),
+    configSig: headerConfigSig(header?.config),
   }
+}
+
+// 压缩路径只保存提示类别和计划状态，不把提示、用户消息和任务正文复制进报告。
+function noticeClass(data) {
+  const kind = data.source?.kind
+  const id = asString(data.id)
+  if (kind === 'plugin:lean-subagent-settlement-guard' && id.startsWith('lean-subagent-guard-stop-')
+    || kind === 'plugin:lean-todo-anchor' && id.startsWith('lean-todo-closeout-')
+    || kind === 'plugin:lean-boost-gate' && id.startsWith('lean-boost-gate-')) return 'stop'
+  if (['plugin:lean-skill-nudge', 'plugin:lean-focus-drift-guard', 'plugin:lean-todo-anchor', 'plugin:lean-subagent-settlement-guard'].includes(kind)) return 'advisory'
+  return 'other'
+}
+
+function planStatus(data) {
+  const todos = asArray(data.todos)
+  return todos.length ? (todos.every(t => t?.status === 'completed') ? 'done' : 'open') : null
 }
 
 /**
@@ -254,10 +289,21 @@ export function compactEvent(value) {
           reason: data.reason,
           header: {
             config: { model: data.header?.config?.model },
-            derived: headerDerived(asArray(data.header?.tools)),
+            derived: headerDerived(asArray(data.header?.tools), data.header),
           },
         },
       }
+    case 'compaction/end':
+      return { type, seq, data: { failed: data.error !== undefined || data.failed === true } }
+    case 'system/message':
+      return { type, seq, systemUpdate: data.message?.content != null }
+    case 'tool/ptc-dispatch-start':
+    case 'tool/ptc-dispatch':
+      return { type, seq, data: { parentCallId: asString(data.parentCallId), subCallId: asString(data.subCallId),
+        name: asString(data.name), isError: data.isError === true,
+        ...(Number.isInteger(data.meta?.leanBash?.exitCode) ? { meta: { leanBash: { exitCode: data.meta.leanBash.exitCode } } } : {}) } }
+    case 'user/message': return { type, noticeClass: noticeClass(data) }
+    case 'todo/write': return { type, planStatus: planStatus(data) }
     case 'step/start':
       return { type, seq }
     case 'turn/end':
@@ -282,6 +328,7 @@ export function compactEvent(value) {
           derivedToolResult: derived,
           result: {
             exitCode: exit === null ? null : Number(exit[1]),
+            textBytes: Buffer.byteLength(text, 'utf8'),
             // The compact event drops the text body, so every gateway statistic
             // that used to be regexed out of it must be derived here. Otherwise
             // `--json`/CLI totals silently disagree with the full path.
@@ -509,8 +556,90 @@ export function toolResultDerived(data = {}) {
       batch = { source: 'text', items, totalItems, failedItems, unknownItems }
     }
   }
+  const inspection = isError && (errorCode === 'LEAN_NATIVE_INSPECTION' || /No Bash command ran\./.test(text)) ? 'redirect'
+    : !isError && text.startsWith('[LEAN native read]\n') ? 'read' : undefined
   return { callId: asString(data.message?.toolCallId) || asString(data.result?.toolCallId) || asString(data.toolCallId) || asString(data.callId),
-    isError, errorCode, errorCategory, batch }
+    isError, errorCode, errorCategory, batch, ...(inspection ? { inspection } : {}) }
+}
+
+function emptyEfficiency() {
+  return { advisorySteps: 0, stopSteps: 0, stopCacheRead: 0, stopWithUsage: 0,
+    redirectCalls: 0, afterRedirectSteps: 0, afterRedirectCacheRead: 0, afterRedirectWithUsage: 0,
+    routedReads: 0, completedTurns: 0, plannedTurns: 0, completedPlans: 0 }
+}
+
+function withRates(counts, turns) {
+  return { ...counts, turnCompletionRate: turns ? counts.completedTurns / turns : null,
+    planCompletionRate: counts.plannedTurns ? counts.completedPlans / counts.plannedTurns : null }
+}
+
+// 收尾续跑必须紧随一个无工具的回答，同步收到其他消息时不把开销单独归给提醒。
+// 拒绝后的首次请求仅为候选成本，多项并发拒绝共享一次请求。
+function measureEfficiency(events, records, turns) {
+  const totals = emptyEfficiency()
+  const cache = new Map()
+  for (const r of records) if (Number.isFinite(r.cacheReadTokens)) cache.set(r.seq, r.cacheReadTokens)
+  const bash = new Set()
+  let plan, stopped = false, redirected = false, step
+  for (const event of events) {
+    const data = event.data ?? {}
+    switch (event.type) {
+      case 'turn/end': {
+        const done = ['completed', 'turnEnd'].includes(data.reason?.kind)
+        if (done) totals.completedTurns++
+        if (plan) totals.plannedTurns++
+        if (done && plan === 'done') totals.completedPlans++
+        break
+      }
+      case 'turn/start': break
+      case 'todo/write':
+        plan = event.planStatus ?? planStatus(data) ?? plan
+        continue
+      case 'step/start':
+        step = { advisory: false, stop: false, other: false }
+        continue
+      case 'user/message':
+        if (step) step[event.noticeClass ?? noticeClass(data)] = true
+        continue
+      case 'assistant/message': {
+        const tokens = cache.get(event.seq)
+        if (step?.advisory) totals.advisorySteps++
+        if (step?.stop && stopped && !step.other) {
+          totals.stopSteps++
+          if (tokens !== undefined) { totals.stopWithUsage++; totals.stopCacheRead += tokens }
+        } else if (step && redirected) {
+          totals.afterRedirectSteps++
+          if (tokens !== undefined) { totals.afterRedirectWithUsage++; totals.afterRedirectCacheRead += tokens }
+        }
+        stopped = true
+        redirected = false
+        step = undefined
+        continue
+      }
+      case 'tool/call':
+        stopped = false
+        if (data.name === 'bash' && data.callId) bash.add(data.callId)
+        continue
+      case 'tool/result': {
+        const r = toolResultDerived(data)
+        if (!bash.delete(r.callId)) continue
+        if (r.inspection === 'redirect') { totals.redirectCalls++; redirected = true }
+        if (r.inspection === 'read') totals.routedReads++
+        continue
+      }
+      default: continue
+    }
+    plan = step = undefined
+    stopped = redirected = false
+    bash.clear()
+  }
+  return withRates(totals, turns)
+}
+
+function sumEfficiency(sessions) {
+  const totals = emptyEfficiency()
+  for (const key of Object.keys(totals)) totals[key] = sumField(sessions, s => s.efficiency?.[key])
+  return withRates(totals, sumField(sessions, s => s.turns))
 }
 
 const GATEWAY_ACTIONS = new Set(['search', 'describe', 'call', 'list'])
@@ -570,6 +699,60 @@ const emptyGateway = () => ({
   avgSequenceLength: null,
 })
 
+// 仅保存计数和调用标识。完整回执与压缩回执使用同样的结束条件。
+const ptcFields = ['overlappingBatches', 'readBatches', 'overlappingReadBatches', 'writeBatches', 'mixedBatches',
+  'incompleteBatches', 'failedSubCalls', 'completedSubCalls', 'nonZeroBash', 'failedPrograms']
+const ptcRead = new Set(['read', 'grep', 'glob', 'read_image'])
+const ptcWrite = new Set(['write', 'apply_patch', 'multi_edit', 'edit'])
+
+function programWindows(events) {
+  const windows = new Map()
+  for (const { type, data } of events) {
+    if (type !== 'tool/ptc-dispatch-start' && type !== 'tool/ptc-dispatch') continue
+    const parent = asString(data?.parentCallId), id = asString(data?.subCallId)
+    if (!parent) continue
+    let w = windows.get(parent)
+    if (!w) {
+      w = { starts: 0, seen: new Set(), active: new Map(), peak: 0, reads: 0, writes: 0, done: 0, errors: 0, nonZero: 0 }
+      windows.set(parent, w)
+    }
+    if (type === 'tool/ptc-dispatch-start') {
+      if (id && w.seen.has(id)) continue
+      w.starts++
+      if (!id) continue
+      w.seen.add(id)
+      w.active.set(id, data.name)
+      w.peak = Math.max(w.peak, w.active.size)
+      if (ptcRead.has(data.name)) w.reads++
+      if (ptcWrite.has(data.name)) w.writes++
+    } else if (id && w.active.has(id) && w.active.get(id) === data.name) {
+      w.active.delete(id)
+      w.done++
+      if (data.isError === true) w.errors++
+      const exit = data.meta?.leanBash?.exitCode
+      if (data.name === 'bash' && Number.isInteger(exit) && exit !== 0) w.nonZero++
+    }
+  }
+  return windows
+}
+
+function countWindow(stats, w) {
+  if (!w) return
+  stats.completedSubCalls += w.done
+  stats.failedSubCalls += w.errors
+  stats.nonZeroBash += w.nonZero
+  if (w.starts < 2) return
+  if (w.starts !== w.done) { stats.incompleteBatches++; return }
+  stats.peakInFlight = Math.max(stats.peakInFlight, w.peak)
+  if (w.peak > 1) stats.overlappingBatches++
+  // 文件类纯读批次只是并行候选。不能从事件判断数据依赖。
+  if (w.reads === w.starts) {
+    stats.readBatches++
+    if (w.peak > 1) stats.overlappingReadBatches++
+  } else if (w.writes) stats.writeBatches++
+  else stats.mixedBatches++
+}
+
 /**
  * Build one session's metrics from its event log plus the token ledger.
  * Every field is derived from events; nothing is inferred from the file path
@@ -596,7 +779,7 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
     if (event.type !== 'request/header') continue
     const data = event.data ?? {}
     // Compacted events carry the derived catalog metrics; full events compute them.
-    const derived = data.header?.derived ?? headerDerived(asArray(data.header?.tools))
+    const derived = data.header?.derived ?? headerDerived(asArray(data.header?.tools), data.header)
     headers.push({
       seq: asNumber(event.seq),
       reason: asString(data.reason) || '(missing)',
@@ -605,6 +788,9 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
       toolNames: derived.toolNames,
       schemaChars: derived.schemaChars,
       schemaCharsByTool: derived.schemaCharsByTool,
+      systemHash: asString(derived.systemHash),
+      toolHash: derived.toolHash ?? derived.signature,
+      configSig: asString(derived.configSig),
       model: asString(data.header?.config?.model) || null,
     })
   }
@@ -673,6 +859,9 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
       seq: asNumber(event.seq),
       ...derived,
       text: toolResultText(event.data),
+      textBytes: Number.isFinite(event.data?.result?.textBytes)
+        ? event.data.result.textBytes
+        : Buffer.byteLength(toolResultText(event.data), 'utf8'),
       // undefined means "not pre-computed"; null means "no exit marker seen".
       exitCode: event.data?.result?.exitCode,
       noMatch: event.data?.result?.noMatch,
@@ -695,6 +884,7 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
     } else {
       call.isError = result.isError
       call.resultText = result.text
+      call.resultBytes = result.textBytes
       call.resultSeq = result.seq
       call.exitCode = result.exitCode
       call.noMatch = result.noMatch
@@ -956,6 +1146,85 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
   if (tokens.unmatched > 0) degrade.push(`token-records-unmatched:${tokens.unmatched}`)
   tokens.coverage = assistantMessages.length > 0 ? tokens.matched / assistantMessages.length : null
 
+  // ---- run_code batch efficiency (sub-call buckets + >16KB output count)
+  const windows = programWindows(events)
+  const runCode = {
+    ...Object.fromEntries(ptcFields.map(key => [key, 0])), peakInFlight: 0,
+    calls: 0,
+    subCalls: 0,
+    subCallBuckets: { '0': 0, '1': 0, '2': 0, '3+': 0 },
+    singleSubCallShare: null,
+    over16kOutputs: 0,
+    maxOutputBytes: 0,
+  }
+  for (const call of orderedCalls) {
+    if (call.name !== 'run_code') continue
+    runCode.calls += 1
+    const window = windows.get(call.callId)
+    countWindow(runCode, window)
+    if (call.isError) runCode.failedPrograms++
+    const subs = window?.starts ?? 0
+    runCode.subCalls += subs
+    const bucket = subs === 0 ? '0' : subs === 1 ? '1' : subs === 2 ? '2' : '3+'
+    runCode.subCallBuckets[bucket] += 1
+    const bytes = asNumber(call.resultBytes)
+    if (bytes > 16384) runCode.over16kOutputs += 1
+    if (bytes > runCode.maxOutputBytes) runCode.maxOutputBytes = bytes
+  }
+  if (runCode.calls > 0) runCode.singleSubCallShare = runCode.subCallBuckets['1'] / runCode.calls
+
+  // ---- cache cliffs: steps after the cold-start request with >=30k uncached input
+  const CACHE_CLIFF_MIN_INPUT = 30_000
+  const compactionSeqs = events
+    .filter(event => event.type === 'compaction/end' && event.data?.error === undefined && event.data?.failed !== true)
+    .map(event => asNumber(event.seq))
+    .sort((a, b) => a - b)
+  const matchedSteps = []
+  const seenStepSeq = new Set()
+  for (const record of records) {
+    if (!messageSeqs.has(record.seq) || seenStepSeq.has(record.seq)) continue
+    seenStepSeq.add(record.seq)
+    matchedSteps.push({
+      seq: asNumber(record.seq),
+      input: asNumber(record.inputTokens),
+      cacheRead: asNumber(record.cacheReadTokens),
+      hasUsage: Number.isFinite(record.inputTokens) && Number.isFinite(record.cacheReadTokens),
+    })
+  }
+  matchedSteps.sort((a, b) => a.seq - b.seq)
+  // 统计高输入请求及相邻账单的变化。事件只能说明同期发生的变化，不能证明供应商缓存过期。
+  const systemSeqs = events.filter(e => e.type === 'system/message' && (e.systemUpdate ?? (e.data?.message?.content != null)))
+    .map(e => asNumber(e.seq))
+  const cacheCliffs = { count: 0, uncachedTokens: 0, readDrops: 0, hitRateDrops: 0, majorityUncached: 0, byCause: {} }
+  let headerIndex = -1
+  for (let i = 1; i < matchedSteps.length; i += 1) {
+    const cur = matchedSteps[i], prev = matchedSteps[i - 1]
+    const prevSeq = prev.seq
+    if (prev.hasUsage && cur.hasUsage) {
+      if (cur.cacheRead < prev.cacheRead) cacheCliffs.readDrops++
+      if (cur.cacheRead * prev.input < prev.cacheRead * cur.input) cacheCliffs.hitRateDrops++
+    }
+    if (cur.input < CACHE_CLIFF_MIN_INPUT) continue
+    if (cur.hasUsage && cur.input > cur.cacheRead) cacheCliffs.majorityUncached++
+    let cause = 'unknown'
+    while (headers[headerIndex + 1]?.seq <= prevSeq) headerIndex++
+    const before = headers[headerIndex]
+    while (headers[headerIndex + 1]?.seq <= cur.seq) headerIndex++
+    const after = headers[headerIndex]
+    const inStep = seq => seq > prevSeq && seq <= cur.seq
+    if (compactionSeqs.some(inStep)) cause = 'compaction'
+    else if (systemSeqs.some(inStep) || (before?.systemHash && after?.systemHash && before.systemHash !== after.systemHash)) {
+      cause = 'header-system'
+    } else if (after && inStep(after.seq)) {
+      if (before && before.toolHash !== after.toolHash) cause = 'header-tools'
+      else if (before && before.configSig !== after.configSig) cause = 'header-config'
+      else if (after.reason === 'resume') cause = 'resume'
+    }
+    cacheCliffs.count += 1
+    cacheCliffs.uncachedTokens += cur.input
+    cacheCliffs.byCause[cause] = (cacheCliffs.byCause[cause] ?? 0) + 1
+  }
+
   const createdAt = asNumber(sessionEvent?.createdAt)
     || (events.length > 0 ? asNumber(events[0].time) : (now ?? Date.now()))
   const origin = asString(sessionEvent?.origin) || (asNumber(sessionEvent?.delegationDepth) > 0 ? 'subagent' : 'main')
@@ -978,6 +1247,7 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
     turns,
     turnErrors,
     compactions,
+    efficiency: measureEfficiency(events, records, turns),
     requests: steps,
     // One step == one model round trip in this harness, so steps and requests match.
     steps,
@@ -1010,6 +1280,8 @@ export function buildSessionMetrics({ id, file, events, malformedLines = 0, enco
     phase,
     gateway,
     tokens,
+    runCode,
+    cacheCliffs,
   }
 }
 
@@ -1091,6 +1363,7 @@ function summarizeSet(sessions) {
   const withPhase = sessions
   return {
     sessions: sessions.length,
+    efficiency: sumEfficiency(sessions),
     origin: sessions.reduce((acc, session) => {
       acc[session.origin] = (acc[session.origin] ?? 0) + 1
       return acc
@@ -1132,6 +1405,38 @@ function summarizeSet(sessions) {
       output: sumField(withPhase, session => session.tokens.output),
       cacheRead: sumField(withPhase, session => session.tokens.cacheRead),
     },
+    runCode: (() => {
+      const calls = sumField(withPhase, session => session.runCode?.calls)
+      const subCalls = sumField(withPhase, session => session.runCode?.subCalls)
+      const subCallBuckets = { '0': 0, '1': 0, '2': 0, '3+': 0 }
+      let maxOutputBytes = 0
+      for (const session of withPhase) {
+        mergeCounts(subCallBuckets, session.runCode?.subCallBuckets ?? {})
+        if (asNumber(session.runCode?.maxOutputBytes) > maxOutputBytes) maxOutputBytes = session.runCode.maxOutputBytes
+      }
+      return {
+        calls,
+        subCalls,
+        ...Object.fromEntries(ptcFields.map(key => [key, sumField(withPhase, session => session.runCode?.[key])])),
+        peakInFlight: withPhase.reduce((peak, s) => Math.max(peak, s.runCode?.peakInFlight ?? 0), 0),
+        subCallBuckets,
+        singleSubCallShare: calls > 0 ? subCallBuckets['1'] / calls : null,
+        over16kOutputs: sumField(withPhase, session => session.runCode?.over16kOutputs),
+        maxOutputBytes,
+      }
+    })(),
+    cacheCliffs: (() => {
+      const byCause = {}
+      for (const session of withPhase) mergeCounts(byCause, session.cacheCliffs?.byCause ?? {})
+      return {
+        count: sumField(withPhase, session => session.cacheCliffs?.count),
+        uncachedTokens: sumField(withPhase, session => session.cacheCliffs?.uncachedTokens),
+        readDrops: sumField(withPhase, session => session.cacheCliffs?.readDrops),
+        hitRateDrops: sumField(withPhase, session => session.cacheCliffs?.hitRateDrops),
+        majorityUncached: sumField(withPhase, session => session.cacheCliffs?.majorityUncached),
+        byCause,
+      }
+    })(),
     sessionsWithTokens: withPhase.filter(session => session.tokens.matched > 0).length,
     gatewayCalls: sumField(withPhase, session => session.gateway.calls),
     firstTool: withPhase.reduce((acc, session) => {
@@ -1376,6 +1681,22 @@ export function renderText(report, options = {}) {
   lines.push(`bootstrap requests ${aggregate.bootstrapRequests} · promoted requests ${aggregate.promotedRequests}`)
   lines.push(`bash calls ${aggregate.shellCalls} · non-zero exit ${aggregate.shellNonZeroExit} (${pct(aggregate.shellNonZeroExitRate)})`)
   lines.push(`tokens (matched ${aggregate.sessionsWithTokens} sessions): input ${aggregate.tokens.input} · output ${aggregate.tokens.output} · cacheRead ${aggregate.tokens.cacheRead}`)
+  const e = aggregate.efficiency
+  lines.push(`advisory steps ${e.advisorySteps} · stop continuations ${e.stopSteps} (cacheRead ${e.stopCacheRead}, usage ${e.stopWithUsage}/${e.stopSteps})`)
+  lines.push(`native reads ${e.routedReads} · redirects ${e.redirectCalls} · following requests ${e.afterRedirectSteps} (candidate cacheRead ${e.afterRedirectCacheRead}, usage ${e.afterRedirectWithUsage}/${e.afterRedirectSteps})`)
+  lines.push(`completed turns ${e.completedTurns}/${aggregate.turns} (${pct(e.turnCompletionRate)}) · completed plans ${e.completedPlans}/${e.plannedTurns} (${pct(e.planCompletionRate)})`)
+  const rc = aggregate.runCode
+  if (rc && rc.calls > 0) {
+    const b = rc.subCallBuckets
+    lines.push(`run_code: calls ${rc.calls} · subCalls ${rc.subCalls} · buckets 0:${b['0']} 1:${b['1']} 2:${b['2']} 3+:${b['3+']} (1-call ${pct(rc.singleSubCallShare)}) · >16KB ${rc.over16kOutputs} (max ${rc.maxOutputBytes}B)`)
+    lines.push(`PTC dispatch overlap ${rc.overlappingBatches}/${rc.readBatches + rc.writeBatches + rc.mixedBatches} · file reads ${rc.overlappingReadBatches}/${rc.readBatches} · writes ${rc.writeBatches} · mixed ${rc.mixedBatches} · incomplete ${rc.incompleteBatches} · peak ${rc.peakInFlight}`)
+    lines.push(`PTC errors ${rc.failedSubCalls}/${rc.completedSubCalls} · programs failed ${rc.failedPrograms}/${rc.calls} · nested Bash non-zero ${rc.nonZeroBash}`)
+  }
+  const cc = aggregate.cacheCliffs
+  if (cc && cc.count > 0) {
+    lines.push(`cache cliffs (≥30k uncached): ${cc.count} · uncached ${cc.uncachedTokens} · events ${JSON.stringify(cc.byCause)}`)
+  }
+  if (cc) lines.push(`cache read drops ${cc.readDrops} · hit-rate drops ${cc.hitRateDrops} · ≥30k majority uncached ${cc.majorityUncached}`)
   lines.push(`token coverage: ${pct(aggregate.dataQuality.tokenCoverage)} of ${aggregate.dataQuality.assistantMessages} assistant messages · unmatched records ${aggregate.dataQuality.tokenRecordsUnmatched}`)
   lines.push('')
   lines.push('== per-session distribution ==')

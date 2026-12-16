@@ -41,7 +41,7 @@ const NOTICE_SUMMARY = {
   refresh: '已按请求全量刷新全局规则',
 }
 const digest = text => createHash('sha256').update(text).digest('hex')
-const heading = section => `## ${section.number}. ${section.title}\n\n${section.body}`
+const heading = section => `## ${section.number}. ${section.title}\n\n${section.trigger ? `> 适用：${section.trigger}\n\n` : ''}${section.body}`
 
 /** Parse stable numbered sections; a leading applicability line is catalog metadata. */
 export function parseRules(text) {
@@ -328,6 +328,16 @@ function liveCwdFor(ctx, session) {
 
 const REMOTE_HOST_FAILURE = Symbol('remote-host-failure')
 
+/** 当前 live 作用域：供探测前后与读取项目文件后核对，变化时丢弃旧 refs/正文。 */
+const liveScopeFor = (ctx, session) => {
+  const latestRemote = remoteHostFor(ctx, session)
+  if (latestRemote?.[REMOTE_HOST_FAILURE]) return { host: undefined, cwd: undefined }
+  return {
+    host: latestRemote?.id ?? null,
+    cwd: latestRemote !== undefined ? latestRemote.cwd : liveCwdFor(ctx, session),
+  }
+}
+
 function remoteHostFor(ctx, session) {
   try {
     const wd = ctx.get?.('workingDirectory')
@@ -404,19 +414,12 @@ async function projectReferences(ctx, session, state, signal) {
   const cached = state.project
   if (cached?.cacheSource === cacheSource && cached.host === host && cached.cwd === cwd && cached.remaining > 0) {
     try {
-      // 目录版本覆盖增删/重命名；文件自身的版本单独检查，不能用目录版本代替。
-      let stable = true
-      for (const dir of cached.dirs) {
-        if ((await probe(dir.path))?.version !== dir.version) { stable = false; break }
-      }
-      if (stable) {
-        const fresh = []
-        for (const name of cached.paths) {
-          const ref = await probe(name)
-          if (ref?.type !== 'file') { stable = false; break }
-          fresh.push(ref)
-        }
-        if (stable) {
+      // 目录版本覆盖增删/重命名；文件自身的版本单独检查，不能用目录版本代替。并行探测降低每步串行往返。
+      const dirRefs = await Promise.all(cached.dirs.map(dir => probe(dir.path)))
+      const dirsStable = dirRefs.every((ref, index) => ref?.version === cached.dirs[index].version)
+      if (dirsStable) {
+        const fresh = await Promise.all(cached.paths.map(name => probe(name)))
+        if (fresh.every(ref => ref?.type === 'file')) {
           cached.remaining--
           state.remoteProjectError = null
           return { cwd, refs: fresh, failed: false, fs, remote: remoteHost !== undefined, host }
@@ -509,12 +512,8 @@ async function projectReferences(ctx, session, state, signal) {
     else ctx.logger?.warn?.(`${name}: project instruction discovery: ${error.message}`)
   }
   // Confirm live host/cwd did not change while async probes were in flight before caching.
-  const latestRemote = remoteHostFor(ctx, session)
-  const latestHost = latestRemote?.[REMOTE_HOST_FAILURE] ? undefined : (latestRemote?.id ?? null)
-  const latestCwd = latestRemote?.[REMOTE_HOST_FAILURE]
-    ? undefined
-    : (latestRemote !== undefined ? latestRemote.cwd : liveCwdFor(ctx, session))
-  const scopeUnchanged = latestHost === host && latestCwd === cwd
+  const latestScope = liveScopeFor(ctx, session)
+  const scopeUnchanged = latestScope.host === host && latestScope.cwd === cwd
   // 无目录版本或探测失败时走完整发现；即使有版本也定期重检仓库边界。
   state.project = scopeUnchanged && versioned && !failed
     ? { cacheSource, host, cwd, dirs, paths: refs.map(r => r.path), remaining: 32 }
@@ -696,6 +695,12 @@ export function apply(ctx, config = {}) {
     })) return []
     const built = await projectParts(ctx, projectFs, filtered, inlineProjectRulesMaxBytes, signal, previous)
     signal?.throwIfAborted()
+    // 文件读取期间 host/cwd 若已切换，丢弃旧作用域的项目规则，下一步重新探测。
+    // hostUnknown 时仍须继续执行下方本地规则作废，避免旧项目规则残留。
+    if (!hostUnknown) {
+      const latestScope = liveScopeFor(ctx, session)
+      if (latestScope.host !== host || latestScope.cwd !== cwd) return []
+    }
     // When switching hosts and the destination happens to have the same path as `ref` or `unavailable`,
     // explicitly retire the previous host's inlined rules so the model does not keep enforcing them.
     const newlyInlined = new Set(built.files.filter(f => f.mode === 'inlined').map(f => f.path))
@@ -785,26 +790,48 @@ export function apply(ctx, config = {}) {
       fallback = projectReferenceLines(filtered)
       const built = await projectParts(ctx, projectFs, filtered, inlineProjectRulesMaxBytes, signal)
       signal?.throwIfAborted()
-      project = built.lines
-      if (built.files.length) projectReceipt = { host, cwd, files: built.files }
-      if (built.fallbackFiles.length) fallbackReceipt = { host, cwd, files: built.fallbackFiles }
+      const latestScope = liveScopeFor(ctx, session)
+      if (latestScope.host !== host || latestScope.cwd !== cwd) {
+        // 读取期间作用域已变：本次不注入旧项目规则也不写回执，下一步按新 scope 重探。
+        fallback = []
+      } else {
+        project = built.lines
+        if (built.files.length) projectReceipt = { host, cwd, files: built.files }
+        if (built.fallbackFiles.length) fallbackReceipt = { host, cwd, files: built.fallbackFiles }
+      }
     }
-    const assemble = extra => pack([...head, ...parts, ...extra.map(text => ({ text }))])
+    const assemble = (extra, projectFirst = false) => {
+      const extraParts = extra.map(text => ({ text, project: true }))
+      return pack(projectFirst ? [...head, ...extraParts, ...parts] : [...head, ...parts, ...extraParts])
+    }
     const exceedsSingleMessage = group => group.some(batch => Buffer.byteLength(batch.map(part => part.text).join('\n\n')) > MAX_MESSAGE_BYTES)
     let batches = assemble(project)
+    let activeProjectLines = project
     let activeProjectReceipt = projectReceipt
     // 项目内联挤占全局章节或单批超限时先降级为引用，仍超限就分步发送，绝不让整块规则失效。
     if ((batches.length > MAX_STEP_MESSAGES || exceedsSingleMessage(batches)) && fallback.length) {
       const degraded = assemble(fallback)
       if (degraded.length < batches.length || (exceedsSingleMessage(batches) && !exceedsSingleMessage(degraded))) {
         batches = degraded
+        activeProjectLines = fallback
         activeProjectReceipt = fallbackReceipt
       }
     }
-    const notices = batches.slice(0, MAX_STEP_MESSAGES).map((batch, index) => {
+    // 全局章节需要超过 2 批时，把项目规则提前到首批内交付，避免本地约束被推迟到后续请求。
+    const projectFirst = batches.length > MAX_STEP_MESSAGES && activeProjectLines.length > 0
+    if (projectFirst) {
+      const reordered = assemble(activeProjectLines, true)
+      if (reordered[0]?.some(part => part.project)) batches = reordered
+    }
+    const deliveredBatches = batches.slice(0, MAX_STEP_MESSAGES)
+    const projectBatchIndex = deliveredBatches.reduce((acc, batch, index) => batch.some(part => part.project) ? index : acc, -1)
+    const allProjectDelivered = batches.every((batch, index) => !batch.some(part => part.project) || index < MAX_STEP_MESSAGES)
+    const notices = deliveredBatches.map((batch, index) => {
       const text = batch.map(part => part.text).join('\n\n')
       const entries = batch.filter(part => part.number !== undefined).map(part => ({ number: part.number, digest: part.digest }))
-      const attachReceipt = index === batches.length - 1 ? activeProjectReceipt : undefined
+      const attachReceipt = projectFirst
+        ? (allProjectDelivered && index === projectBatchIndex ? activeProjectReceipt : undefined)
+        : (index === batches.length - 1 ? activeProjectReceipt : undefined)
       const notice = message(file, kind, text, entries, digest(text), summary, attachReceipt)
       const oversize = batch.filter(part => part.oversize).map(part => part.oversize)
       if (oversize.length) notice.source.rules.oversize = oversize
@@ -921,7 +948,7 @@ export function apply(ctx, config = {}) {
     name: 'rule_search',
     host: 'independent',
     isConcurrencySafe: ALWAYS_CONCURRENCY_SAFE,
-    description: 'Search global rules by topic or keyword: 核心/红线/证据/输出/记录/编码/排障/本机/第三方, coding/debug/record. Returns an index, not full bodies. In LEAN full-rules mode all sections arrive automatically; use rule_load only for explicit refresh or hybrid mode.',
+    description: 'Hidden gateway tool: call via tool_gateway action="call" name="rule_search" input={"query":"..."}. Search global rules by topic or keyword: 核心/红线/证据/输出/记录/编码/排障/本机/第三方, coding/debug/record. Returns an index, not full bodies. In LEAN full-rules mode all sections arrive automatically; use rule_load only for explicit refresh or hybrid mode.',
     parameters: { type: 'object', properties: { query: { type: 'string', description: 'Optional keywords; empty lists all sections.' } }, required: [], additionalProperties: false },
     output,
     async execute(args) {
@@ -937,7 +964,7 @@ export function apply(ctx, config = {}) {
         const result = !query ? `Rule sections (${sections.length}) in ${file}:\n${list(sections)}`
           : matches.length ? `Matching rule sections (${matches.length}):\n${list(matches.slice(0, 30))}`
             : `No rule sections match "${query}".\nRule sections (${sections.length}):\n${list(sections)}`
-        return { text: `${result}\nLoad topics with rule_load({"sections":["<number or title>"]}); section 0 is automatic.` }
+        return { text: `${result}\nLoad topics via tool_gateway action="call" name="rule_load" input={"sections":["<number or title>"]}; section 0 is automatic.` }
       } catch (error) { return { text: `rule_search unavailable: ${error.message}` } }
     },
   })
@@ -946,7 +973,7 @@ export function apply(ctx, config = {}) {
     name: 'rule_load',
     host: 'independent',
     isConcurrencySafe: ALWAYS_CONCURRENCY_SAFE,
-    description: 'Load up to three task-relevant global rule sections by number or title. Core section 0 is automatic (all sections are automatic in full mode); pass refreshCore:true to re-inject after editing the rules file — full mode re-sends the whole file, hybrid mode re-sends section 0. Unchanged delivered or pending versions are reused; changed content can reload. Rules remain below system, developer, direct user instructions and more-specific project rules.',
+    description: 'Hidden gateway tool: call via tool_gateway action="call" name="rule_load" input={...}. Load up to three task-relevant global rule sections by number or title. Core section 0 is automatic (all sections are automatic in full mode); pass refreshCore:true to re-inject after editing the rules file — full mode packs and re-sends the whole file in batches, hybrid mode re-sends section 0. Unchanged delivered or pending versions are reused; changed content can reload. Rules remain below system, developer, direct user instructions and more-specific project rules.',
     parameters: {
       type: 'object',
       properties: {
@@ -979,28 +1006,66 @@ export function apply(ctx, config = {}) {
         const topics = selected.filter(section => section.number !== 0)
         const pending = topics.filter(section => state.versions.get(section.number) !== section.digest)
         const skipped = topics.filter(section => state.versions.get(section.number) === section.digest)
-        const loading = fullRefresh ? [] : pending.slice(0, MAX_LOAD_SECTIONS)
-        if (loading.length) {
-          const text = `专项规则，来源：${file}；同编号内容替代先前版本。\n\n${loading.map(heading).join('\n\n')}`
-          agent.inbox.append('next-step', message(file, 'topics', text, loading.map(section => ({ number: section.number, digest: section.digest }))))
-        }
         const lines = []
-        if (loading.length) lines.push(`Loaded for the next request: ${loading.map(section => section.title).join(', ')}.`)
+        const loading = fullRefresh ? [] : pending.slice(0, MAX_LOAD_SECTIONS)
+        const oversized = loading.filter(section => Buffer.byteLength(heading(section)) > MAX_MESSAGE_BYTES)
+        const delivered = loading.filter(section => Buffer.byteLength(heading(section)) <= MAX_MESSAGE_BYTES)
+        if (delivered.length) {
+          const parts = [
+            { text: `专项规则，来源：${file}；同编号内容替代先前版本。` },
+            ...delivered.map(section => ({ text: heading(section), entry: { number: section.number, digest: section.digest } })),
+          ]
+          for (const batch of pack(parts)) {
+            const text = batch.map(part => part.text).join('\n\n')
+            const entries = batch.map(part => part.entry).filter(Boolean)
+            agent.inbox.append('next-step', message(file, 'topics', text, entries))
+          }
+          lines.push(`Loaded for the next request: ${delivered.map(section => section.title).join(', ')}.`)
+        }
+        for (const section of oversized) lines.push(`Section ${section.number} is ${Buffer.byteLength(heading(section))} bytes and exceeds the single-message limit; read ${file} directly.`)
         if (!fullRefresh && skipped.length) lines.push(`Already loaded unchanged (delivered or pending): ${skipped.map(section => section.title).join(', ')}.`)
         if (fullRefresh) {
-          // full 模式下 refreshCore 按描述刷新整个规则文件，不要求 sections 里带 "0"。
-          const text = [
-            `全局规则已按显式请求全量刷新，来源：${file}；本块替代本会话先前注入的全部全局章节。`,
-            ...sections.map(heading),
-          ].join('\n\n')
-          const bytes = Buffer.byteLength(text)
-          if (bytes > MAX_MESSAGE_BYTES) {
-            lines.push(`The rules file needs ${bytes} bytes and cannot be re-injected as one message; read ${file} directly.`)
-          } else {
-            const entries = sections.map(section => ({ number: section.number, digest: section.digest }))
-            agent.inbox.append('next-step', message(file, 'core', text, entries, digest(text), NOTICE_SUMMARY.refresh))
-            lines.push(`All ${sections.length} sections were re-injected for the next request.`)
+          // full 模式下 refreshCore 按描述刷新整个规则文件；复用 pack 分批复用，同时退役已删章节并记录超限回执。
+          const headerText = `全局规则已按显式请求全量刷新，来源：${file}；本块替代本会话先前注入的全部全局章节。`
+          const presentNumbers = new Set(sections.map(section => section.number))
+          const removed = [...new Set([...state.versions.keys(), ...state.oversize.keys()])]
+            .filter(number => !presentNumbers.has(number))
+            .sort((a, b) => a - b)
+          const bodyParts = removed.map(number => ({
+            text: `第 ${number} 章已从该规则文件移除，其先前内容不再适用。`,
+            entry: { number, digest: null },
+          }))
+          const skippedOversize = []
+          for (const section of sections) {
+            const text = heading(section)
+            const bytes = Buffer.byteLength(text)
+            if (bytes > MAX_MESSAGE_BYTES) {
+              skippedOversize.push(section)
+              bodyParts.push({
+                text: `第 ${section.number} 章正文 ${bytes} 字节，超过单条消息上限，未注入；请用 read 读取 ${file} 的第 ${section.number} 章。`,
+                oversize: { number: section.number, digest: section.digest },
+              })
+            } else {
+              bodyParts.push({ text, entry: { number: section.number, digest: section.digest } })
+            }
           }
+          if (bodyParts.length === 0) {
+            lines.push('No rule sections found to re-inject.')
+          } else {
+            const headerFitsFirst = Buffer.byteLength(headerText) + 2 + Buffer.byteLength(bodyParts[0].text) <= MAX_MESSAGE_BYTES
+            const batches = pack(headerFitsFirst ? [{ text: headerText }, ...bodyParts] : bodyParts)
+            batches.forEach((batch, index) => {
+              const text = batch.map(part => part.text).join('\n\n')
+              const entries = batch.map(part => part.entry).filter(Boolean)
+              const oversize = batch.map(part => part.oversize).filter(Boolean)
+              const notice = message(file, index === 0 ? 'core' : 'topics', text, entries, digest(text), NOTICE_SUMMARY.refresh)
+              if (oversize.length) notice.source.rules.oversize = oversize
+              agent.inbox.append('next-step', notice)
+            })
+            const count = sections.length - skippedOversize.length
+            lines.push(`All ${count} sections were re-injected across ${batches.length} message(s) for the next request.`)
+          }
+          for (const section of skippedOversize) lines.push(`Section ${section.number} exceeds the single-message limit and was not re-injected; read ${file} directly.`)
         } else if (core.length && refreshCore) {
           const text = [
             `全局核心规则已按显式请求刷新，来源：${file}；本节替代本会话先前注入的核心块。`,

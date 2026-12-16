@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
+import { pathToFileURL } from 'node:url'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -9,15 +10,19 @@ import * as program from '../official-run-code.mjs'
 import * as gateway from '../tool-gateway.mjs'
 import { apply as normalize } from '../tool-call-normalizer.mjs'
 import { isGatewayEligible } from '../gateway-policy.mjs?release=20261106-fixes'
-import { mountAgentLoopTestDependencies, runtime } from './runtime-helper.mjs'
+import { mountAgentLoopTestDependencies, runtime, runtimeRoot } from './runtime-helper.mjs'
 
 const [ { Context }, { createScope, bindScopeParent }, { ToolStep }, { Session, SESSION_FORMAT_VERSION }, ptc ] = await Promise.all(
   ['cordis', 'dsh-scope', 'dsh-tools/pipeline', 'dsh-session', 'dsh-tool-registry-ptc'].map(n => runtime('@deepseek-ai/' + n)),
 )
 
-async function fixture(t, onProbeStart, mode = 'read-only') {
+async function fixture(t, onProbeStart, mode = 'read-only', options = {}) {
   const ctx = new Context()
   t.after(() => ctx.fiber.dispose())
+  if (options.loader) {
+    const { default: Loader } = await runtime('@deepseek-ai/cordis-plugin-loader')
+    await ctx.plugin(Loader, { baseUrl: pathToFileURL(join(runtimeRoot, 'cordis.yml')).href })
+  }
   await mountAgentLoopTestDependencies(ctx)
   for (const n of ['dsh-fs-local', 'dsh-subprocess-local', 'dsh-sandbox-local']) {
     await ctx.plugin((await runtime('@deepseek-ai/' + n)).default, {})
@@ -38,10 +43,10 @@ async function fixture(t, onProbeStart, mode = 'read-only') {
     name: 'bash', description: 'In-memory command outcomes', host: 'bound',
     parameters: { type: 'object', properties: { command: { type: 'string' }, description: { type: 'string' } }, required: ['command', 'description'] },
     output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: value.stdout.text }] },
-    execute: async ({ command }) => ({ kind: 'foreground', exitCode: Number(command), timedOut: false, aborted: false,
+    execute: async ({ command }) => ({ kind: 'foreground', exitCode: Number(command) || 0, timedOut: false, aborted: false,
       stdout: { text: 'fixture output' }, stderr: { text: 'private fixture' } }),
   })
-  ctx.tools.register({
+  const baseRead = {
     name: 'read', description: 'In-memory long document',
     parameters: { type: 'object', properties: { file_path: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' } }, required: ['file_path'] },
     output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: value.body }] },
@@ -49,7 +54,12 @@ async function fixture(t, onProbeStart, mode = 'read-only') {
       if (args.limit < 1) throw new Error('invalid arguments: limit must be a positive integer')
       return { body: 'example row\n'.repeat(500) + 'document-tail' }
     },
-  })
+  }
+  ctx.tools.register(options.host ? {
+    ...baseRead, origin: baseRead,
+    parameters: { ...baseRead.parameters, properties: { ...baseRead.parameters.properties, host: { type: 'string' } } },
+    resolveHost: () => ({ id: 'fixture' }),
+  } : baseRead)
   ctx.tools.register({
     name: 'grep', description: 'In-memory pattern fixture',
     parameters: { type: 'object', properties: { pattern: { type: 'string' } }, required: ['pattern'] },
@@ -97,9 +107,10 @@ async function fixture(t, onProbeStart, mode = 'read-only') {
     subagentResidentTools: ['fixture_read', 'read', 'grep', 'bash', 'run_code'], subagentCompactionTools: ['fixture_read', 'read', 'grep', 'bash', 'run_code'],
     keptSections: ['tools:lean-sdk'],
   })
-  await lean.plugin(program, { bindingTools: ['read', 'grep', 'bash', 'fixture_read', 'fixture_blocked', 'fixture_hidden', 'fixture_peek', 'fixture_commit', 'tool_gateway'] })
+  const pluginCtx = options.loader ? lean.extend({ baseUrl: new URL('../lean.patch.yml', import.meta.url).href }) : lean
+  await pluginCtx.plugin(program, { bindingTools: ['read', 'grep', 'bash', 'fixture_read', 'fixture_blocked', 'fixture_hidden', 'fixture_peek', 'fixture_commit', 'tool_gateway'] })
   await lean.plugin(gateway, {})
-  await lean.plugin({ name: 'program-normalization', apply: normalize }, { dedupeRecentReads: true, maxMcpInlineBytes: 16384 })
+  await lean.plugin({ name: 'program-normalization', apply: normalize }, { guideNativeBashInspection: true, enforceNativeInspection: true, dedupeRecentReads: true, maxMcpInlineBytes: 16384 })
   await lean.plugin({ name: 'program-fixture-guard', inject: ['tools'], apply(c) {
     c.tools.guard(execution => execution.name === 'fixture_blocked' ? 'fixture policy refused the nested call' : undefined)
   } })
@@ -137,6 +148,25 @@ async function fixture(t, onProbeStart, mode = 'read-only') {
 
 const text = result => result.content?.filter(c => c.type === 'text').map(c => c.text).join('\n') ?? ''
 
+test('real preset Loader assembles the official program SDK from the host tree', async t => {
+  const f = await fixture(t, undefined, 'read-only', { loader: true })
+  const { agent } = await f.create()
+  assert.ok(f.step(agent).declarations.some(d => d.name === 'run_code'))
+  assert.match((await f.sections(agent)).find(s => s.name === 'tools:lean-sdk')?.text ?? '', /file_path: string/)
+})
+
+test('program read inherits the parent host even under stacked host and LEAN wrappers', async t => {
+  const f = await fixture(t, undefined, 'read-only', { host: true })
+  const { agent } = await f.create()
+  const read = f.step(agent).declarations.find(d => d.name === 'read')
+  assert.equal(read.parameters.properties.host.type, 'string')
+  const sdk = (await f.sections(agent)).find(s => s.name === 'tools:lean-sdk')?.text ?? ''
+  assert.match(sdk, /file_path: string/)
+  assert.doesNotMatch(sdk, /\bhost\??: string/)
+  const result = await f.code(agent, `inspect((await tools.read({file_path:'fixture'})).body.length)`)
+  assert.equal(result.isError, false, result.error?.message)
+})
+
 test('program errors reach the parent and inherited child with usable locations and intact state', async t => {
   const f = await fixture(t), { agent: parent } = await f.create(), { agent: child } = await f.create({ parent })
   for (const agent of [parent, child]) {
@@ -168,6 +198,26 @@ test('program errors reach the parent and inherited child with usable locations 
     const corrected = await f.code(agent, 'inspect(await tools.grep({pattern:String.raw`\\bword\\b`}))')
     assert.equal(corrected.isError, false, corrected.error?.message)
     assert.doesNotMatch(text(corrected), /Hint:/)
+  }
+})
+
+test('LEAN routes inline file probes to the official program on parent and child steps', async t => {
+  const f = await fixture(t), { agent: parent } = await f.create(), { agent: child } = await f.create({ parent })
+  for (const agent of [parent, child]) {
+    const scripts = [
+      `node -e "console.log(require('fs').readFileSync('file.ts','utf8').length)"`,
+      `python3 - <<'PY'\nprint(open('file.ts').read())\nPY`,
+    ]
+    for (const command of scripts) {
+      const result = await f.run(agent, 'bash', { command, description: 'Inspect a file' })
+      assert.equal(result.error?.info?.code, 'LEAN_NATIVE_INSPECTION')
+      assert.match(result.error.message, /run_code.*Promise.all/)
+    }
+    const relay = await f.code(agent, 'const probe = await tools.bash({ description: "Read fixture", command: "cat notes.md" }); inspect(probe.stdout.text)')
+    assert.equal(relay.isError, false, relay.error?.message)
+    assert.match(text(relay), /fixture output[\s\S]*tools\.read/)
+    assert.doesNotMatch(text(relay), /use native bash directly/)
+    assert.match(text(await f.code(agent, 'inspect(probe.exitCode)')), /0/)
   }
 })
 

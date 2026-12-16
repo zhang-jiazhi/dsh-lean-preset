@@ -12,13 +12,21 @@ export function createProgramBashFeedback() {
   const programs = new WeakMap()
   const start = token => {
     if (typeof token === 'symbol' && Symbol.keyFor(token) === undefined) {
-      programs.set(token, { count: 0, issues: 0, samples: [] })
+      programs.set(token, { count: 0, issues: 0, samples: [], order: new Map() })
     }
   }
-  const observe = (parent, value) => {
+  // 派发时登记序号，并行 commands 的编号对应代码顺序，而非完成顺序。
+  const reserve = (parent, callId, inspection) => {
+    const state = programs.get(parent)
+    if (!state || typeof callId !== 'string' || callId.length === 0 || state.order.has(callId)) return
+    state.count += 1
+    state.order.set(callId, state.count)
+    state.inspection ??= inspection
+  }
+  const observe = (parent, value, callId) => {
     const state = programs.get(parent)
     if (!state) return
-    state.count++
+    const index = typeof callId === 'string' && state.order.has(callId) ? state.order.get(callId) : (state.count += 1)
     if (value?.kind !== 'foreground') return
     const flags = []
     if (value.timedOut === true) flags.push('timeout')
@@ -30,7 +38,7 @@ export function createProgramBashFeedback() {
     } else if (flags.length === 0) flags.push('exit unknown')
     if (flags.length === 0) return
     state.issues++
-    if (state.samples.length < 4) state.samples.push(`#${state.count} ${flags.join(', ')}`)
+    if (state.samples.length < 4) state.samples.push(`#${index} ${flags.join(', ')}`)
   }
   const finish = (exec, decision, content) => {
     const state = programs.get(exec.token)
@@ -41,14 +49,22 @@ export function createProgramBashFeedback() {
       notes.push(`[LEAN bash] ${state.samples.join(' | ')}${more > 0 ? ` | +${more} more` : ''}. Check each command's exit semantics before relying on results.`)
     }
     const session = exec.agent?.session
-    if (session && !guided.has(session) && plainBashRelay(exec.arguments?.code)) {
+    const target = state?.inspection
+    if (session && target && !guided.has(session)) {
+      if (exec.toolStep?.declarations?.some(d => d.name === target && (d.host ?? 'bound') === (exec.definition?.host ?? 'bound'))) {
+        guided.add(session)
+        notes.push(target === 'run_code'
+          ? 'LEAN tool choice: process files in this program with tools.read/grep/glob instead of inline Bash scripts.'
+          : `LEAN tool choice: use tools.${target} for file inspection. Batch independent reads with Promise.all and inspect summaries.`)
+      }
+    } else if (session && !guided.has(session) && plainBashRelay(exec.arguments?.code)) {
       const bash = exec.toolStep?.declarations?.find(d => d.name === 'bash')
       if (bash && (bash.host ?? 'bound') === (exec.definition?.host ?? 'bound')) {
         guided.add(session)
-        notes.push('LEAN tool choice: use native bash directly for a single command. Keep run_code when computing, filtering, or reusing REPL state.')
+        notes.push('LEAN tool choice: use native bash directly for one build, test, Git or CLI command. Use read/grep/glob for files and run_code for scripted checks.')
       }
     }
     return notes.length ? { ...decision, content: [...content, { type: 'text', text: notes.join('\n') }] } : decision
   }
-  return { start, observe, finish }
+  return { start, reserve, observe, finish }
 }

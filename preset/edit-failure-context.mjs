@@ -441,11 +441,16 @@ export async function apply(ctx, trusted = {}) {
       if (!snapshot) return original
       const hint = buildEditFailureContext(snapshot, target, diagnosticCode, options)
       if (!hint) return original
-      return {
+      const nextResult = {
         ...original,
         content: [...original.content, { type: 'text', text: hint }],
         ...readResult.additionalContexts?.length ? { additionalContexts: [...(original.additionalContexts ?? []), ...readResult.additionalContexts] } : {},
       }
+      // 嵌套在 run_code 里的 edit/apply_patch 只把 error.message 带回程序，同步一份片段提示。
+      if (exec.parent && typeof original?.error?.message === 'string' && !original.error.message.includes(hint)) {
+        nextResult.error = { ...original.error, message: `${original.error.message}\n${hint}` }
+      }
+      return nextResult
     } catch {
       // Diagnostics are optional: preserve the exact failure when unavailable.
       return original

@@ -38,8 +38,17 @@ export function apply(ctx) {
   // what those internal `this` calls actually resolve to.
   const engine = ctx.get('compaction')
   if (engine === undefined) throw new Error(`${name}: compaction service is not available`)
-  const states = new WeakMap()
-  const operations = new WeakMap()
+  // 状态挂在共享 engine 上，热重载新世代复用同一份 per-session 保护状态。
+  const SHARED_KEY = Symbol.for('@local/dsh-agent-preset-lean/compaction-refill-guard.state')
+  let shared = engine[SHARED_KEY]
+  if (!shared || typeof shared !== 'object') {
+    shared = { states: new WeakMap(), operations: new WeakMap() }
+    try {
+      Object.defineProperty(engine, SHARED_KEY, { value: shared, configurable: true, enumerable: false })
+    } catch { /* 不可扩展 engine：退回世代内状态 */ }
+  }
+  const states = shared.states instanceof WeakMap ? shared.states : new WeakMap()
+  const operations = shared.operations instanceof WeakMap ? shared.operations : new WeakMap()
   const stateFor = session => {
     let state = states.get(session)
     if (!state) {

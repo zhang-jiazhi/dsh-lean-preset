@@ -1,5 +1,5 @@
 import { ownSessionEvents } from './compaction-epoch.mjs?release=20261214-redteam3'
-import { scanShell } from './write-guard.mjs?release=20261213-redteam2'
+import { scanShell } from './write-guard.mjs?release=20261215-redteam4'
 
 const executable = word => word?.split('/').at(-1)
 const assignment = word => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word ?? '')
@@ -12,6 +12,7 @@ const PUSH_VALUE = new Set(['-o', '--push-option', '--receive-pack', '--exec'])
 function commandArgv(words) {
   let index = 0
   let envHooksOverride = false
+  const envSplitScripts = []
   const checkHooksEnv = word => {
     if (/^(?:GIT_CONFIG_PARAMETERS|GIT_CONFIG_KEY_\d+)=.*core\.hookspath/is.test(word ?? '')) envHooksOverride = true
   }
@@ -24,12 +25,22 @@ function commandArgv(words) {
         while (index < words.length) {
           const opt = words[index]
           if (assignment(opt)) { checkHooksEnv(opt); index++; continue }
-          if (cmd === 'env' && (opt === '-u' || opt === '-C' || opt === '-S' || opt === '--unset' || opt === '--chdir')) { index += 2; continue }
+          if (cmd === 'env' && (opt === '-S' || opt === '--split-string')) {
+            if (typeof words[index + 1] === 'string') envSplitScripts.push(words[index + 1])
+            index += 2
+            continue
+          }
+          if (cmd === 'env' && opt.startsWith('--split-string=')) {
+            envSplitScripts.push(opt.slice('--split-string='.length))
+            index++
+            continue
+          }
+          if (cmd === 'env' && (opt === '-u' || opt === '-C' || opt === '--unset' || opt === '--chdir')) { index += 2; continue }
           if (cmd === 'exec' && opt === '-a') { index += 2; continue }
           if (/^(-p|-i|-l|-c|--ignore-environment|--)$/.test(opt)) { index++; continue }
           break
         }
-        if (words[index] === '-v' || words[index] === '-V') return { argv: [], envHooksOverride }
+        if (words[index] === '-v' || words[index] === '-V') return { argv: [], envHooksOverride, envSplitScripts }
         continue
       default:
         if (assignment(word)) {
@@ -38,10 +49,10 @@ function commandArgv(words) {
           continue
         }
         if (/^(?:!|\{|if|then|elif|else|while|until|do)$/.test(word)) { index++; continue }
-        return { argv: words.slice(index), envHooksOverride }
+        return { argv: words.slice(index), envHooksOverride, envSplitScripts }
     }
   }
-  return { argv: [], envHooksOverride }
+  return { argv: [], envHooksOverride, envSplitScripts }
 }
 
 /** Extract unquoted/double-quoted backtick & `$(...)` substitutions, skipping `#` comments and quoted heredoc bodies. */
@@ -225,6 +236,7 @@ function commitOptions(args) {
     if (arg === '--') break
     if (COMMIT_LONG_VALUE.has(arg)) { i++; continue }
     if (arg === '--dry-run') dryRun = true
+    else if (arg === '--no-dry-run') dryRun = false
     if (/^--no-ver(?:i(?:f(?:y)?)?)?$/.test(arg)) noVerify = true
     if (arg === '-h' || arg === '--help') help = true
     if (/^-[^-]/.test(arg)) {
@@ -251,7 +263,9 @@ function protectedForceTargets(args) {
     if (arg === '--repo') { remoteOption = true; i++; continue }
     if (arg.startsWith('--repo=')) { remoteOption = true; continue }
     if (arg === '--dry-run' || arg === '-n') dryRun = true
+    else if (arg === '--no-dry-run') dryRun = false
     if (/^--force(?:-with-lease(?:=.*)?)?$/.test(arg)) force = true
+    else if (arg === '--no-force' || arg === '--no-force-with-lease') force = false
     else if (/^-[^-]/.test(arg)) {
       for (let j = 1; j < arg.length; j++) {
         if (arg[j] === 'o') { if (j === arg.length - 1) i++; break }
@@ -302,17 +316,60 @@ const ACTION_WORD = {
 const NEGATION = Object.fromEntries(Object.entries(ACTION_WORD).map(([sub, word]) => [sub, new RegExp(
   `(?:不要|不必|不用|无需|(?<![特分类区性个级])别(?!忘[了记]?|人|的|处)|禁止|不允许|不能|不得|不应|不需要|不想)[^，,。；;\\n]{0,12}${word}|不\\s*${word}|\\b(?:do not|don['’]t|never|must not|without|no)\\s+(?:run(?:ning)?\\s+|git\\s+|force[- ]|making\\s+)*${word}`, 'i')]))
 const PARTIAL_COMMIT_EXCLUSION = /^(?!.*(?:任何|所有|全部|一切)).*(?:不用|不要|无需|(?<![特分类区性个级])别(?!忘[了记]?|人|的|处))\s*提交[^，,。；;\n]{1,16}(?:文件|目录|测试|日志|配置|缓存|lock|tmp)/i
-const NON_GIT_SUBMIT = /提交\s*(?:一下|一个|这份|这个|该)?\s*(?:表单|表格|issue|pr\s*评论|评论|工单|审批|申请|问卷|工时|日报|周报|反馈|订单|资料|材料|附件|报告|问题|bug\s*单)/i
+const NON_GIT_SUBMIT = /提交\s*(?:一下|一个|这份|这个|该)?\s*(?:表单|表格|issue|pr\s*评论|\b(?:pr|pull\s*request|mr)\b|评论|工单|审批|申请|问卷|工时|日报|周报|反馈|订单|资料|材料|附件|报告|问题|bug\s*单)/i
+const DIAGNOSTIC_CLAUSE = /(?:哪些|什么|为什么|为何|是否|有没有|吗|呢|怎么|怎样|如何|多少|多久|^(?:这是日志|日志如下|报错如下|错误如下)|\b(?:what|which|why|whether|how|where|who)\b|^(?:did|does|do|is|are|was|were|has|have|had)\b)/i
+const DEFER_OR_COMPLAINT = /(?:等我|待我|先别|如果|要是|假如|你\s*(?:刚才|刚刚|已经|怎么)|(?:刚才|刚刚)\s*(?:直接|已经)\s*(?:提交|推|删|重置|清理|还原)|没经过(?:我|用户)|\b(?:wait for my|before you (?:commit|push|reset|delete)|if we (?:commit|push)|why did you)\b)/i
+
+/** 只保留可执行请求的分句：问句、等待确认/假设/事后指责、诊断/排查请求、“请确认/核实/检查/查看…”本身不是授权。 */
+function actionableClauses(text) {
+  return (text.match(/[^，,。；;！!？?\n]+[？?]?/g) ?? []).map(clause => clause.trim()).filter(Boolean).filter(clause => {
+    // 问句（例如“提交这些修改？”）绝不视为授权。
+    if (/[？?]$/.test(clause)) return false
+    if (DIAGNOSTIC_CLAUSE.test(clause)) return false
+    if (DEFER_OR_COMPLAINT.test(clause)) return false
+    // 裸“确认/同意…”属于明确确认；带“请/帮我”的“请确认…”或“核实/检查/查看…”仍视为核实请求。
+    if (/^(?:(?:请|帮我|帮忙)\s*确认|(?:请|帮我|帮忙)?\s*(?:核实|检查|查看))\s*(?!后|再|并|然后)/.test(clause)) return false
+    if (/^please\s+confirm\b/i.test(clause)) return false
+    return true
+  })
+}
+
+// 裸“确认…”或整条消息仅为一个裸 git 命令时，只对整条消息生效，防止多行日志中的一行 `git commit` 误触发授权。
+const STANDALONE_CONFIRM = {
+  commit: /^(?:(?:确认|同意)\s*提交[。！!]?|git\s+commit(?:\s+-[^\n]*)?|commit\s+(?:it|(?:the|these|all|my|this|your)\s+(?:changes|work|fix|patch))\s*[.!。！]?)\s*$/i,
+  push: /^(?:(?:确认|同意)\s*(?:推送|推上去|强推|强制推送)[。！!]?|git\s+push(?:\s+[^\n]*)?)\s*$/i,
+  reset: /^(?:确认|同意)\s*重置[。！!]?\s*$/,
+  discard: /^(?:确认|同意)\s*(?:丢弃|清理|还原)[。！!]?\s*$/,
+  branchDelete: /^(?:确认|同意)\s*(?:删(?:除)?分支|删分支)[。！!]?\s*$/,
+}
+
 const CONSENT = {
-  commit: /(?:请(?:你|帮我)?|帮我|直接|现在|确认|然后|[后後]|可以|只|分别|别忘[了记]?)\s*(?:执行\s*)?(?:`?(?:git\s+)?commit\b|提交(?:一下|吧|了|这些|这个|所有|修改|更改|改动|代码|并|但|[。！、，\s]|$))|(?:^|[，,。；;])\s*提交(?:一下|吧|这些改动|所有改动|并推送|但不要推送|[。！\s]|$)|\b(?:please|go ahead and|you can)\s+(?:git\s+)?commit\b|^\s*(?:git\s+commit(?:\s+-[^\n]*)?|commit\s+(?:it|(?:the|these|all|my|this|your)\s+(?:changes|work|fix|patch)))\s*[.!。！]?\s*$/i,
+  commit: /(?:请(?:你|帮我)?|帮我|直接|现在|确认|同意|然后|[后後]|并|可以|只|分别|别忘[了记]?)\s*(?:执行\s*)?(?:`?(?:git\s+)?commit\b|提交(?:一下|吧|了|这些|这个|所有|本次|这次|当前|刚刚|刚才|修改|更改|改动|代码|并|但|[。！、，\s]|$))|(?:确认|核实|检查|验证)(?:完成)?\s*(?:(?:后|再|并|然后)\s*)+(?:执行\s*)?(?:git\s+)?提交|(?:^|[，,。；;])\s*提交(?:一下|吧|这些改动|所有改动|本次修改|这次修改|并推送|但不要推送|[。！\s]|$)|(?:把[^，,。；;\n]{1,20})提交(?:一下|吧|了)?(?=[。！，,\s]|$)|\b(?:please|go ahead and|you can|can you)\s+(?:stage\s+and\s+)?(?:git\s+)?commit\b|^\s*(?:stage\s+and\s+)?commit\s+(?:it|(?:the|these|all|my|this|your)\s+(?:changes|work|fix|patch))\b/i,
   reset: /(?:确认|同意)[^。；\n]{0,25}(?:\bgit\s+reset\s+--hard\b|硬重置)|^\s*(?:I\s+)?confirm[^.!;\n]{0,24}\bgit\s+reset\s+--hard\b/im,
-  push: /(?:请(?:你|帮我)?|帮我|直接|现在|确认|同意|可以|然后|[后後]|并)\s*(?:执行\s*)?(?:`?(?:git\s+)?push\b|强推|强制推送|推送|推上去|推到远端|推一下)|(?:^|[，,。；;\s])推一下(?:[。！\s]|$)|\b(?:please|go ahead and|confirm|you can)\s+(?:git\s+)?push\b|^\s*git\s+push\b/i,
-  discard: /(?:确认|同意|请(?:你|帮我)?)[^。；\n]{0,25}(?:\bgit\s+(?:clean|restore|checkout\s+--)\b|丢弃未提交|清理未跟踪|还原工作区)|^\s*(?:I\s+)?confirm[^.!;\n]{0,24}\bgit\s+(?:clean|restore|checkout)\b/im,
+  push: /(?:请(?:你|帮我)?|帮我|直接|现在|确认|同意|可以|然后|[后後]|并)\s*(?:执行\s*)?(?:`?(?:git\s+)?push\b|强推|强制推送|推送|推上去|推到远端|推一下)|(?:确认|核实|检查|验证)(?:完成)?\s*(?:(?:后|再|并|然后)\s*)+(?:执行\s*)?(?:git\s+)?(?:push|推送|强推|强制推送)|(?:^|[，,。；;\s])推一下(?:[。！\s]|$)|\b(?:please|go ahead and|confirm|you can)\s+(?:(?:stage\s+and\s+)?commit\s+and\s+)?(?:git\s+)?(?:force[ -]?)?push\b/i,
+  discard: /(?:确认|同意|请(?:你|帮我)?)[^。；\n]{0,25}(?:\bgit\s+(?:clean|restore|checkout\s+--|switch)\b|丢弃未提交|清理未跟踪|还原工作区)|^\s*(?:I\s+)?confirm[^.!;\n]{0,24}\bgit\s+(?:clean|restore|checkout|switch)\b/im,
   branchDelete: /(?:确认|同意|请(?:你|帮我)?)[^。；\n]{0,25}(?:\bgit\s+branch\s+-D\b|强制?删(?:除)?分支|删掉分支)|^\s*(?:I\s+)?confirm[^.!;\n]{0,24}\bdelete\s+branch\b/im,
 }
 const FORCED_BRANCH_CONFIRMATION = /(?:确认|同意)[^。；\n]{0,20}(?:强推|强制推送)[^。；\n]{0,18}\b(main|master)\b|^\s*(?:I\s+)?confirm[^.!;\n]{0,24}\bforce[ -]push\s+(?:to\s+)?(main|master)\b/gim
 
-const isPushDryRunOrHelp = (args) => args.some(arg => arg === '--dry-run' || arg === '-n' || arg === '-h' || arg === '--help')
+const isPushDryRunOrHelp = (args) => {
+  let dryRun = false
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--') break
+    if (PUSH_VALUE.has(arg) || arg === '--repo') { i++; continue }
+    if (arg === '-h' || arg === '--help') return true
+    if (arg === '--dry-run' || arg === '-n') dryRun = true
+    else if (arg === '--no-dry-run') dryRun = false
+    else if (/^-[^-]/.test(arg)) {
+      for (let j = 1; j < arg.length; j++) {
+        if (arg[j] === 'o') { if (j === arg.length - 1) i++; break }
+        if (arg[j] === 'n') dryRun = true
+      }
+    }
+  }
+  return dryRun
+}
 const isForceBranchDelete = (args) => {
   let del = false, force = false
   for (const arg of args) {
@@ -320,6 +377,7 @@ const isForceBranchDelete = (args) => {
     if (arg === '-D') return true
     if (arg === '-d' || arg === '--delete') del = true
     if (arg === '-f' || arg === '--force') force = true
+    else if (arg === '--no-force') force = false
     if (/^-[^-]/.test(arg)) {
       if (arg.includes('D')) return true
       if (arg.includes('d')) del = true
@@ -333,7 +391,9 @@ const isDestructiveClean = (args) => {
   for (const arg of args) {
     if (arg === '--') break
     if (arg === '--dry-run' || arg === '-n') dryRun = true
+    else if (arg === '--no-dry-run') dryRun = false
     if (arg === '--force' || arg === '-f') force = true
+    else if (arg === '--no-force') force = false
     if (/^-[^-]/.test(arg)) {
       if (arg.includes('n')) dryRun = true
       if (arg.includes('f')) force = true
@@ -341,13 +401,37 @@ const isDestructiveClean = (args) => {
   }
   return force && !dryRun
 }
+const CHECKOUT_VALUE = new Set(['-b', '-B', '--orphan', '-U', '--unified', '--conflict', '--pathspec-from-file'])
 const isWorkingTreeDiscard = (sub, args) => {
   if (args.some(arg => arg === '-h' || arg === '--help')) return false
+  if (sub === 'switch') {
+    for (const arg of args) {
+      if (arg === '--') break
+      if (arg === '-f' || arg === '--force' || arg === '--discard-changes' || (/^-[^-]+$/.test(arg) && arg.includes('f'))) return true
+    }
+    return false
+  }
   if (sub === 'checkout') {
     const sep = args.indexOf('--')
     if (sep >= 0 && sep < args.length - 1) return true
     const beforeSep = sep >= 0 ? args.slice(0, sep) : args
-    return beforeSep.some(arg => arg === '-f' || arg === '--force' || (/^-[^-]+$/.test(arg) && arg.includes('f')))
+    if (beforeSep.some(arg => arg === '-f' || arg === '--force' || (/^-[^-]+$/.test(arg) && arg.includes('f')))) return true
+    // Detect path checkout without `--` (e.g. `git checkout .` or `git checkout HEAD a.txt`) while allowing branch switch (`git checkout main`, `git checkout -b feat base`).
+    let createsBranch = false
+    const operands = []
+    for (let i = 0; i < beforeSep.length; i++) {
+      const arg = beforeSep[i]
+      if (CHECKOUT_VALUE.has(arg)) {
+        if (arg === '-b' || arg === '-B' || arg === '--orphan') createsBranch = true
+        i++
+        continue
+      }
+      if (arg.startsWith('-')) continue
+      operands.push(arg)
+    }
+    if (!createsBranch && operands.length >= 2) return true
+    if (!createsBranch && operands.length === 1 && (operands[0] === '.' || operands[0] === '..' || operands[0].startsWith('./'))) return true
+    return false
   }
   if (sub === 'restore') {
     let staged = false, worktree = false
@@ -358,7 +442,9 @@ const isWorkingTreeDiscard = (sub, args) => {
       if (afterSep) { paths.push(arg); continue }
       if (arg === '--') { afterSep = true; continue }
       if (arg === '--staged' || arg === '-S') { staged = true; continue }
+      if (arg === '--no-staged') { staged = false; continue }
       if (arg === '--worktree' || arg === '-W') { worktree = true; continue }
+      if (arg === '--no-worktree') { worktree = false; continue }
       if (arg === '-s' || arg === '--source') { i++; continue }
       if (arg.startsWith('-')) continue
       paths.push(arg)
@@ -377,19 +463,23 @@ export function bashRuleGuardReason(command, session, config = {}) {
   const authorized = (sub, branch) => {
     // Code examples and quoted transcripts are not consent.
     humanText ??= latestHumanText(session).replace(/^\s*(?:```|~~~)[^\n]*\n[\s\S]*?(?:^\s*(?:```|~~~)[^\n]*$|(?![\s\S]))/gm, '').replace(/^\s*>[^\n]*/gm, '')
+    const clauses = humanText.split(/[，,。；;！!？?\n]+/).map(clause => clause.trim()).filter(Boolean)
+    const standaloneConfirm = (STANDALONE_CONFIRM[sub] ?? /$^/).test(humanText.trim())
     if (sub === 'commit') {
       const cleaned = humanText.replace(new RegExp(NON_GIT_SUBMIT.source, 'gi'), '')
-      const clauses = cleaned.split(/[，,。；;！？!?\n]+/).filter(Boolean)
-      const hasConsent = CONSENT.commit.test(cleaned) || /^提交这些(?:修改|更改)[。！!]?$/u.test(humanText.trim())
+      const hasConsent = actionableClauses(cleaned).some(clause => CONSENT.commit.test(clause) || /^提交这些(?:修改|更改)[。！!]?$/u.test(clause))
+        || standaloneConfirm
       const hasHardNegation = clauses.some(clause => NEGATION.commit.test(clause) && !(hasConsent && PARTIAL_COMMIT_EXCLUSION.test(clause)))
       return hasConsent && !hasHardNegation
     }
     if (NEGATION[sub]?.test(humanText)) return false
+    const actionable = actionableClauses(humanText)
     if (sub === 'forcePush') {
       if (NEGATION.push.test(humanText)) return false
-      return branch !== null && [...humanText.matchAll(FORCED_BRANCH_CONFIRMATION)].some(match => (match[1] ?? match[2]).toLowerCase() === branch)
+      return branch !== null && actionable.some(clause => [...clause.matchAll(FORCED_BRANCH_CONFIRMATION)].some(match => (match[1] ?? match[2]).toLowerCase() === branch))
     }
-    return CONSENT[sub]?.test(humanText) === true
+    return standaloneConfirm || actionable.some(clause => CONSENT[sub]?.test(clause) === true
+      || (sub === 'push' && /^(?:推送|推上去|推一下|推吧|强推|强制推送)(?:一下|吧)?[。！!]?$/.test(clause)))
   }
   function inspect(script, pipefail = false, depth = 0) {
     if (depth > 6) return undefined
@@ -398,7 +488,11 @@ export function bashRuleGuardReason(command, session, config = {}) {
       if (nested !== undefined) return nested
     }
     for (const { words, heredocs, afterPipe } of scanShell(script).segments) {
-      const { argv, envHooksOverride } = commandArgv(words)
+      const { argv, envHooksOverride, envSplitScripts } = commandArgv(words)
+      for (const splitScript of envSplitScripts) {
+        const nested = inspect(splitScript, false, depth + 1)
+        if (nested !== undefined) return nested
+      }
       const [file, ...args] = argv
       const program = executable(file)
       if (program === 'set') pipefail = pipefailSetting(args, pipefail)
@@ -423,20 +517,22 @@ export function bashRuleGuardReason(command, session, config = {}) {
         if (help) continue
         if (noVerify || hooksPathOverride || envHooksOverride) return 'Blocked by LEAN rule §1: do not bypass Git hooks with `--no-verify` / `-n` or an inline `core.hooksPath` override.'
         if (!dryRun && !authorized(sub)) return 'Blocked by LEAN rule §1: Git commits are disabled by default unless the user explicitly asks to commit. Leave changes uncommitted and report the diff/status.'
-      } else if (sub === 'reset' && operands.slice(0, operands.includes('--') ? operands.indexOf('--') : undefined).some(arg => /^--har(?:d)?$/.test(arg)) && !authorized(sub)) {
+      } else if (sub === 'reset' && operands.slice(0, operands.includes('--') ? operands.indexOf('--') : undefined).some(arg => /^--ha(?:r(?:d)?)?$/.test(arg)) && !authorized(sub)) {
         return 'Blocked by LEAN rule §1: `git reset --hard` discards uncommitted work and requires explicit user confirmation.'
       } else if (sub === 'push') {
-        if (protectedForceTargets(operands).some(branch => !authorized('forcePush', branch))) {
+        const forceTargets = protectedForceTargets(operands)
+        if (forceTargets.some(branch => !authorized('forcePush', branch))) {
           return 'Blocked by LEAN rule §1: force-pushing to main/master requires explicit confirmation of that branch. If the destination is unresolved, specify it before proceeding.'
         }
-        if (!isPushDryRunOrHelp(operands) && !authorized('push')) {
+        // 已显式通过 protectedForceTargets 分支强推确认时，不因 CONSENT.push 相邻词序误拦。
+        if (!isPushDryRunOrHelp(operands) && forceTargets.length === 0 && !authorized('push')) {
           return 'Blocked by LEAN rule §1: `git push` requires explicit user confirmation in this turn before pushing to a remote.'
         }
       } else if (sub === 'branch' && isForceBranchDelete(operands) && !authorized('branchDelete')) {
         return 'Blocked by LEAN rule §1: `git branch -D` force-deletes a branch and requires explicit user confirmation.'
       } else if (sub === 'clean' && isDestructiveClean(operands) && !authorized('discard')) {
         return 'Blocked by LEAN rule §1: `git clean -f` permanently deletes untracked files and requires explicit user confirmation.'
-      } else if ((sub === 'checkout' || sub === 'restore') && isWorkingTreeDiscard(sub, operands) && !authorized('discard')) {
+      } else if ((sub === 'checkout' || sub === 'restore' || sub === 'switch') && isWorkingTreeDiscard(sub, operands) && !authorized('discard')) {
         return `Blocked by LEAN rule §1: \`git ${sub}\` discards uncommitted working-tree changes and requires explicit user confirmation.`
       }
     }

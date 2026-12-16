@@ -136,6 +136,8 @@ const scan = (command) => {
   const segments = []
   const redirects = []
   let words = []
+  let pendingHeredocs = []
+  let segOwner = -1
   let word = ''
   let startedWord = false
   let quote = null
@@ -151,9 +153,11 @@ const scan = (command) => {
   }
   const flushSegment = () => {
     flushWord()
-    if (words.length > 0) {
-      segments.push({ words, heredocs: [], afterPipe })
+    if (words.length > 0 || pendingHeredocs.length > 0) {
+      segments.push({ words, heredocs: pendingHeredocs, afterPipe })
+      segOwner = segments.length - 1
       words = []
+      pendingHeredocs = []
       afterPipe = false
     }
   }
@@ -217,11 +221,16 @@ const scan = (command) => {
     }
     if (ch === '<' && command[i + 1] === '<') {
       if (command[i + 2] === '<') {
-        // Here-string (`<<< word`): consume only the redirection word, never swallow the rest of the line.
+        // Here-string (`<<< word`): consume only the redirection word and record its payload
+        // on heredocs so shell guards (e.g. `bash <<< 'git commit'`) inspect it too.
         flushWord()
         let j = i + 3
         while (command[j] === ' ' || command[j] === '\t') j += 1
         const hs = readWord(j)
+        if (hs.value.length > 0) {
+          if (words.length === 0 && segOwner >= 0) segments[segOwner].heredocs.push(hs.value)
+          else pendingHeredocs.push(hs.value)
+        }
         i = hs.next
         continue
       }
@@ -292,6 +301,7 @@ const scan = (command) => {
     }
     if (ch === '|' || ch === ';' || ch === '&' || ch === '(' || ch === ')' || ch === '\n') {
       flushSegment()
+      segOwner = -1
       if (ch !== '\n') afterPipe = ch === '|' && command[i + 1] !== '|'
       i += ch === '|' && (command[i + 1] === '|' || command[i + 1] === '&') ? 2 : 1
       continue

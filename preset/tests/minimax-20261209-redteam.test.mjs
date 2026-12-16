@@ -29,7 +29,7 @@ import {
   ledgerText,
   SESSION_RETRIEVAL_CLOSE,
   SESSION_RETRIEVAL_OPEN,
-} from '../compaction-file-ledger-entry-20261214-redteam3.mjs'
+} from '../compaction-file-ledger-entry-20261216-opt13.mjs'
 import {
   apply as applyReplyLoopGuard,
   guardLlmStream,
@@ -44,9 +44,9 @@ import {
   recordSkillUsageAsync,
   renderCompactSkillCatalog,
 } from '../skill-search.mjs?release=20261209-audit'
-import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261214-redteam3.mjs'
-import { apply as applyNormalizer } from '../tool-call-normalizer-entry-20261214-redteam3.mjs'
-import { parseJsonPreservingUnsafeIntegers } from '../tool-gateway-entry-20261214-redteam3.mjs'
+import { apply as applyBootstrap } from '../tool-bootstrap-entry-20261216-opt13.mjs'
+import { apply as applyNormalizer } from '../tool-call-normalizer-entry-20261216-opt13.mjs'
+import { parseJsonPreservingUnsafeIntegers } from '../tool-gateway-entry-20261215-redteam4.mjs'
 import { loadEntryYaml } from './entry-schema.mjs'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, runtime } from './runtime-helper.mjs'
 
@@ -554,11 +554,11 @@ test('20261209-minimax lean.patch.yml wiring contract', async () => {
   assert.equal(loopGuard.config.maxRetriesPerStep, 1)
 
   const norm = plugins.find(r => r.id === 'tool-call-normalizer')
-  assert.equal(norm.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261214-redteam3.mjs')
+  assert.equal(norm.name, '@local/dsh-agent-preset-lean/tool-call-normalizer-entry-20261216-opt13.mjs')
   assert.equal(norm.config.compactBrowserSnapshots, true)
 
   const skillSearch = plugins.find(r => r.id === 'skill-search')
-  assert.equal(skillSearch.name, '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261214-redteam3.mjs')
+  assert.equal(skillSearch.name, '@local/dsh-agent-preset-lean/skills-on-demand-entry-20261216-routing.mjs')
   assert.equal(skillSearch.config.usageStorePath, '~/.dsh/state/lean-skill-usage.json')
 })
 

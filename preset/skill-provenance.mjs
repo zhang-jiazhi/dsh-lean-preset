@@ -15,7 +15,13 @@ const origin = skill => ({
 
 function nativeView(skills, lookup) {
   let registry = skills
-  while (registry?.[ORIGINAL]) registry = registry[ORIGINAL]
+  const seen = new Set()
+  while (registry?.[ORIGINAL]) {
+    if (seen.has(registry)) return undefined
+    seen.add(registry)
+    registry = registry[ORIGINAL]
+  }
+  if (!registry || typeof registry !== 'object') return undefined
   const { layers, collectFresh, listLayerCandidates, revision } = registry
   // alpha.1 / alpha.3 适配边界。未知宿主退回公开目录，不猜路径和优先级。
   if (typeof collectFresh !== 'function' || typeof listLayerCandidates !== 'function'

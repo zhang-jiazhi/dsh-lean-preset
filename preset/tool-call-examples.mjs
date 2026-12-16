@@ -21,8 +21,8 @@ const EXAMPLES = new Map([
   ]],
   ['batch', () => [
     {
-      description: 'Example: inspect a file and log a compact summary',
-      code: 'const r = await tools.read({ file_path: "example.txt", limit: 20 });\nconsole.log(JSON.stringify({ lines: r.lines.length, total: r.totalLines }));',
+      description: 'Example: inspect a file and show a compact summary',
+      code: 'const r = await tools.read({ file_path: "example.txt", limit: 20 });\ninspect({ lines: r.lines.length, total: r.totalLines });',
     },
   ]],
   ['history_context', () => [

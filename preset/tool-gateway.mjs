@@ -20,7 +20,7 @@ export const inject = ['tools']
 import { isGatewayEligible } from './gateway-policy.mjs?release=20261106-fixes'
 import { projectReaStatus } from './rea-status-output.mjs?release=20261110-scoped2'
 import { prepareToolRegistry, toolRegistryView, executeGatewayTools } from './tool-registry-compat.mjs'
-import { describeToolExamples } from './tool-call-examples.mjs?release=20261206-alpha4-opt'
+import { describeToolExamples } from './tool-call-examples.mjs?release=20261214-fix4'
 
 const GATEWAY_NAME = 'tool_gateway'
 const MAX_LIST = 80
@@ -52,9 +52,37 @@ const clip = (value, limit = MAX_DESCRIPTION) => {
 }
 
 /** Eligibility describes LEAN hiding, not admission by the current Agent scope. */
-const eligibleRegistration = (name, registration, agent) => registration !== undefined
+/** 主会话已派生过子代理时，允许经网关调用 send_message 给运行中/已结算子代理续聊，同时不改顶层工具列表以保住 KV 缓存。 */
+const hasSessionSubagent = (agent) => {
+  const session = agent?.session
+  if (!session || typeof session.ownEvents !== 'function') return false
+  for (const event of session.ownEvents()) {
+    const type = event?.type
+    const data = event?.data
+    // 0.3.0-rc.2 父会话派生子代理写入 `subagent/catalog`（不写 `subagent/descriptor`，后者仅在子会话出现）。
+    if (type === 'subagent/catalog') return true
+    if (type === 'tool/call' && (data?.name === 'subagent' || data?.name === 'subagent_fork')) return true
+    if (type === 'user/message' && data?.source?.kind === 'subagent-settled') return true
+  }
+  return false
+}
+
+const isDirectVisible = (ctx, name, agent, view) => {
+  const requestTools = agent?.session?.requestHeader?.()?.tools
+  if (Array.isArray(requestTools)) return requestTools.some(tool => tool?.name === name)
+  if (typeof ctx?.tools?.get === 'function') {
+    try { return ctx.tools.get(name, agent) !== undefined } catch { /* fall back */ }
+  }
+  return view?.visible instanceof Map && view.visible.has(name)
+}
+
+const allowSubagentSendMessage = (ctx, name, agent, view) => name === 'send_message'
+  && hasSessionSubagent(agent)
+  && !isDirectVisible(ctx, name, agent, view)
+
+const makeEligibleRegistration = (ctx, view) => (name, registration, agent) => registration !== undefined
   && registration.when === undefined
-  && (isGatewayEligible(registration.definition, agent) || GATEWAY_ALWAYS.has(name))
+  && (isGatewayEligible(registration.definition, agent) || GATEWAY_ALWAYS.has(name) || allowSubagentSendMessage(ctx, name, agent, view))
 
 /** Never merge a global fallback over restrictions or a conditional scoped shadow. */
 const catalogFor = (ctx, agent) => {
@@ -68,14 +96,14 @@ const catalogFor = (ctx, agent) => {
   const requestTools = agent?.session?.requestHeader?.()?.tools
   for (const [name, registration] of registrations) {
     if (name === GATEWAY_NAME) continue
-    if (!isGatewayEligible(registration.definition, agent) && !GATEWAY_ALWAYS.has(name)) {
-      direct.add(name)
-      continue
-    }
     // Conditions belong to this registration, not a shared definition object.
-    // The gateway has no modelSelection with which to evaluate them truthfully.
+    // 先于 direct 分类：条件不成立的今天不可用，不代表永久不可用（可能下轮就恢复）。
     if (registration.when !== undefined) {
       conditional.add(name)
+      continue
+    }
+    if (!isGatewayEligible(registration.definition, agent) && !GATEWAY_ALWAYS.has(name) && !allowSubagentSendMessage(ctx, name, agent, view)) {
+      direct.add(name)
       continue
     }
     definitions.set(name, registration.definition)
@@ -84,7 +112,7 @@ const catalogFor = (ctx, agent) => {
   const visible = Array.isArray(requestTools)
     ? new Set(requestTools.map(tool => tool?.name).filter(name => typeof name === 'string'))
     : new Set(view.visible instanceof Map ? [...view.visible.keys()].filter(name => direct.has(name)) : [])
-  return { definitions, admissions, direct, conditional, visible }
+  return { definitions, admissions, direct, conditional, visible, view }
 }
 
 // 兼容只返回 content/value 的旧执行器，但不能把空对象或矛盾的错误标记当成功。
@@ -501,7 +529,7 @@ const searchText = (definitions, query, direct, conditional = new Set(), visible
       return noMatchText(direct, query, groups, conditional, visible, available)
     }
     if (terms.join(' ') === 'wait agent') return noMatchText(direct, query, [['wait_agent']], conditional, visible, available)
-    if (terms.every(term => TEAM_TOOLS.has(term))) return noMatchText(direct, query, groups, conditional, visible, available)
+    if (terms.every(term => TEAM_TOOLS.has(term) && !available.has(term))) return noMatchText(direct, query, groups, conditional, visible, available)
     const ordinaryWait = terms.includes('subagent') && terms.includes('wait') && (terms.includes('result') || terms.includes('status'))
     const namedCapability = [...definitions.keys()].some(name => terms.every(term => name.toLowerCase().includes(term)))
     if (ordinaryWait && !namedCapability) return ORDINARY_WAIT_HINT
@@ -741,7 +769,7 @@ const definition = (ctx) => ({
   name: GATEWAY_NAME,
   host: 'independent',
   description: [
-    'Use tool_gateway for hidden tools. NOT gateway tools: resident tools (bash/read/write/edit/apply_patch/read_image/grep/glob/run_code etc.) and Team tools (list_agents/send_message/interrupt_agent/wait_agent/team_task_*). Call these directly only when listed.',
+    'Use tool_gateway for hidden tools. NOT gateway tools: resident tools (bash/read/write/edit/apply_patch/read_image/grep/glob/run_code etc.) and Team tools (list_agents/send_message/interrupt_agent/wait_agent/team_task_*), except `send_message` is gateway-callable by a parent that has spawned a subagent to continue it. Call direct tools directly when listed.',
     '`subagent` is resident at top level, `subagent_fork` is gateway-only there, and both are gateway-reachable from a delegation child. Default to configured routing. Check `list_subagent_models` before overrides.',
     'Discover unfamiliar tools first via the live capability manifest for tool families or action="search". Spaces join terms, commas separate alternatives. Follow paging offsets. Use list only if search misses.',
     'Exact names and input shapes confirmed in this session may be called directly. Search shows [args: ...] (* required, ? optional). If arguments are unknown, use action="describe" with name or names[] (≤8). Calls keep normal approval and policy. Only dispatch is exclusive in the caller.',
@@ -822,9 +850,13 @@ const definition = (ctx) => ({
     // contract instead so one retry fixes it.
     if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
       const unknown = Object.keys(args).filter(key => !GATEWAY_ARG_KEYS.has(key))
-      if (unknown.length > 0) throw new Error(malformedArgumentsText(args, unknown))
+      if (unknown.length > 0) throw new Error(`${malformedArgumentsText(args, unknown)} 目标工具的参数（包括 justification / sandbox_permissions 等审批字段）应放在 "input" 内，不能放在网关顶层。`)
     }
-    const action = args?.action ?? (Array.isArray(args?.calls) ? 'call' : undefined)
+    let action = args?.action
+    if (action === undefined) {
+      if (Array.isArray(args?.calls) || (typeof args?.name === 'string' && args.name.trim().length > 0)) action = 'call'
+      else if (Array.isArray(args?.names) && args.names.length > 0) action = 'describe'
+    }
     if (args?.full_output !== undefined && typeof args.full_output !== 'boolean') throw new Error('full_output must be a boolean.')
     if (args?.parallel !== undefined && typeof args.parallel !== 'boolean') throw new Error('parallel must be a boolean.')
     if (Array.isArray(args?.calls) && action !== 'call') {
@@ -839,7 +871,7 @@ const definition = (ctx) => ({
     if (args?.parallel === true && !Array.isArray(args?.calls)) {
       throw new Error('parallel only applies to calls[] batches.')
     }
-    const { definitions, admissions, direct, conditional, visible } = catalogFor(ctx, exec?.agent)
+    const { definitions, admissions, direct, conditional, visible, view } = catalogFor(ctx, exec?.agent)
     if (action === 'list') return { text: listText(definitions, args?.offset) }
     if (action === 'search') {
       const query = typeof args.query === 'string' ? args.query.trim() : ''
@@ -990,7 +1022,7 @@ const definition = (ctx) => ({
           ...(exec?.rootCallId !== undefined ? { rootCallId: exec.rootCallId } : {}),
           ...(selectedHost !== undefined ? { host: selectedHost } : {}),
         },
-          new Map(items.map(({ name }) => [name, admissions.get(name)])), eligibleRegistration,
+          new Map(items.map(({ name }) => [name, admissions.get(name)])), makeEligibleRegistration(ctx, view),
           maxParallelToolCalls > 1 ? requiresExclusiveTarget : undefined)
       } catch (error) {
         settled = error?.partial

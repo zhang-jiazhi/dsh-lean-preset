@@ -119,6 +119,7 @@ test('Bash rules check command argv and current unambiguous human authorization'
   assert.match(check('git push --force origin', confirmedMain), /destination is unresolved/)
   assert.match(check('git reset --hard HEAD', [human('git reset --hard HEAD')]), /requires explicit user confirmation/)
   assert.equal(check('git reset --hard HEAD', [human('确认执行 git reset --hard HEAD')]), undefined)
+  assert.equal(check('git reset --hard HEAD', [human('确认 git reset --hard 解决这个状态问题')]), undefined)
   assert.match(check('set -euo pipefail; ls | /usr/bin/head', []), /pipefail.*head/)
   assert.equal(check('echo "set -o pipefail; ls | head"; git status # git commit', []), undefined)
   assert.equal(check('git commit --dry-run', []), undefined)

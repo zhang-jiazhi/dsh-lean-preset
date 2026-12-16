@@ -1,8 +1,21 @@
 import assert from 'node:assert/strict'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { planNativeBashInspection } from '../bash-native-inspection.mjs'
 import { apply as normalize } from '../tool-call-normalizer.mjs'
 import { mountToolsTestDependencies, runtime } from './runtime-helper.mjs'
+
+test('自动显示只适用于无歧义的本地文本查看', () => {
+  const route = (command, extra) => planNativeBashInspection({ command, ...extra }, { routeNativeReads: true })?.nativeView
+  assert.equal(route("cd ~/docs && nl -ba foo.md | sed -n '1,7p'"), true)
+  for (const cmd of ['cd /a && cat /b.md', 'cd /a && cat ~/b.md', 'nl -bt foo.md | sed -n 1,2p', 'cd /a && cat ../b.md', 'cat a.md | wc -l', 'cat foo.md > out.txt', 'rg bar foo.md']) {
+    assert.ok(!route(cmd), cmd)
+  }
+  assert.ok(!route('cat a.md', { timeoutMs: 10 }))
+  assert.ok(!route('cat a.md', { run_in_background: true }))
+  assert.ok(!route('cat a.md', { sandbox_permissions: 'workspace-write' }))
+})
 
 test('literal single-file inspections get exact native arguments; ambiguous shell forms never do', () => {
   const cases = [
@@ -68,6 +81,10 @@ test('real dispatch guides only exposed native tools and preserves original pipe
   assert.match(first.content.at(-1).text, /call `grep` directly/)
   assert.equal(second.content.length, 1)
   assert.equal(bodies.at(-1).args.command, script)
+  const mixed = await ctx.tools.execute({ agent, signal: new AbortController().signal, toolStep: ToolStep.capture(ctx.tools, agent),
+    calls: ['ls -l src', 'cat notes.md | wc -l'].map((command, i) => ({ id: `h-${i}`, name: 'bash', arguments: JSON.stringify({ command }) })),
+  })
+  assert.equal(mixed.results.flatMap(x => x.result.content).filter(b => b.text?.startsWith('LEAN tool choice:')).length, 1)
   assert.equal((await call(agent, 'bash', { command: 'npm test' })).value, 'bash retained')
   assert.equal((await call(agent, 'bash', { command: 'cat notes.md' }, false)).value, 'bash retained')
   const explicit = create().agent
@@ -87,6 +104,50 @@ test('real dispatch guides only exposed native tools and preserves original pipe
   assert.equal((await call(restricted, 'bash', { command: 'cat notes.md' })).value, 'bash retained')
   binding.rebind(standardKey)
   assert.equal((await call(agent, 'bash', { command: 'cat notes.md' })).value, 'bash retained')
+})
+
+test('strict LEAN routing corrects each independent inspection before dispatch, without swallowing real CLI work', async t => {
+  const ctx = new Context(); t.after(() => ctx.fiber.dispose()); await mountToolsTestDependencies(ctx)
+  const key = {}, bodies = []
+  await createScope(ctx, key).ctx.plugin({ name: 'inspection-policy', apply: normalize }, { guideNativeBashInspection: true, enforceNativeInspection: true })
+  for (const name of ['bash', 'read', 'grep', 'glob']) ctx.tools.register({
+    name, description: 'fixture', parameters: { type: 'object', additionalProperties: true },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+    execute: async args => { bodies.push(args.command); return 'ok' },
+  })
+  const id = 'strict-routing'
+  const agent = { id, session: Session.create(id, [], { id, version: SESSION_FORMAT_VERSION, createdAt: 1, isSeeded: false, agentPreset: 'fixture', cwd: '/fixture' }) }
+  agent.ctx = createScope(ctx, agent).ctx
+  bindScopeParent(agent, key)
+  let seq = 0
+  const dispatch = async commands => (await ctx.tools.execute({
+    agent, signal: new AbortController().signal, toolStep: ToolStep.capture(ctx.tools, agent),
+    calls: commands.map(command => ({ id: `route-${++seq}`, name: 'bash', arguments: JSON.stringify({ command }) })),
+  })).results.map(item => item.result)
+  const avoid = [
+    'cat a.md', 'cat b.md', 'cat a.md', 'grep -n abc src/a.ts | head -20',
+    'cd /fixture && rg -n term src/ | head -20', 'ls src/', 'find src -name "*.ts"',
+    'cd /fixture && nl -ba file.ts | sed -n 1,5p; echo ===; grep -n term src/file.ts',
+  ]
+  const rejected = await dispatch(avoid)
+  assert.deepEqual(bodies, [])
+  assert.ok(rejected.every(r => r.error?.info?.code === 'LEAN_NATIVE_INSPECTION'))
+  assert.match(rejected[3].error.message, /grep/)
+  assert.match(rejected[5].error.message, /glob/)
+  assert.equal((await dispatch(['cat c.md']))[0].error?.info?.code, 'LEAN_NATIVE_INSPECTION')
+  const real = [
+    'npm test | tail -20', 'git log | grep fix', 'node --test foo.test.js', 'python3 check.py',
+    'rg --version', 'echo hello | grep hello', 'ls -l /dev/null', 'cat foo.txt | wc -l',
+    'node -p process.version', `python3 -c "import sys;print(sys.version)"`,
+    `node -e "require('fs').writeFileSync('x', 'y')"`, 'tail -c 400 test.log',
+  ]
+  await dispatch(real)
+  assert.deepEqual(bodies, real)
+  agent.session.append('user/message', { id: 'ask', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '请用 Bash 原样执行 `cat a.md`' }] }, { surfaceOp: 'append' })
+  assert.equal((await dispatch(['cat a.md']))[0].value, 'ok')
+  await agent.ctx.plugin({ name: 'no-native', inject: ['tools'], apply(c) { c.tools.restrict({ deny: ['grep'] }) } })
+  assert.ok((await dispatch([avoid[3], `python3 -c "print(open('file.ts').read())"`])).every(r => r.value === 'ok'))
 })
 
 test('read deduplication anchors only to a complete top-level result, including long UTF-8 lines', async () => {
@@ -110,4 +171,61 @@ test('read deduplication anchors only to a complete top-level result, including 
   assert.equal((await deliver()).content, undefined)
   await deliver({ name: 'edit', parent: {}, callId: 'write' })
   assert.equal((await deliver()).content, undefined)
+})
+
+test('tilde cd + nl|sed-n and compound pure file-viewing bash are redirected; hint re-arms after repeated read-only bash', async t => {
+  const home = homedir()
+  // 1) ~/ cd + nl -ba | sed -n directly rewrites to native read({file_path, offset, limit})
+  assert.deepEqual(
+    planNativeBashInspection({ command: "cd ~/.dsh/.agent-presets/lean && nl -ba foo.mjs | sed -n '10,59p'" }),
+    { tool: 'read', input: { file_path: join(home, '.dsh/.agent-presets/lean', 'foo.mjs'), offset: 10, limit: 50 } },
+  )
+  // 2) Compound multi-slice pure viewing triggers compoundRead, while tail / sed substitution / binary / wc -l do not
+  assert.deepEqual(
+    planNativeBashInspection({ command: "cd ~/.dsh/.agent-presets/lean && nl -ba a.mjs | sed -n '1,50p'; echo '==='; nl -ba b.mjs | sed -n '20,60p'" }),
+    { tool: 'read', compoundRead: true },
+  )
+  for (const allowed of [
+    'cat README.md | wc -l',
+    'cd /tmp && tail -n 50 app.log',
+    'cd /tmp && tail -c 4000 app.log',
+    "cd /tmp && sed 's/foo/bar/g' a.txt",
+    "cat a.txt | sed 's/foo/bar/g'",
+    'cd /tmp && cat archive.bin',
+  ]) {
+    assert.equal(planNativeBashInspection({ command: allowed })?.compoundRead, undefined, allowed)
+  }
+
+  // 3) Runtime dispatch hard-redirects compound pure-read bash once and re-arms soft hint on 7th complex read-only bash
+  const ctx = new Context(); t.after(() => ctx.fiber.dispose()); await mountToolsTestDependencies(ctx)
+  const leanKey = {}
+  await createScope(ctx, leanKey).ctx.plugin({ name: 'native-inspection-compound', apply: normalize }, { guideNativeBashInspection: true })
+  for (const name of ['bash', 'read', 'grep', 'glob']) ctx.tools.register({
+    name, description: 'fixture', parameters: { type: 'object', additionalProperties: true },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+    execute: async () => `${name} ok`,
+  })
+  const agent = {
+    id: 'compound-test',
+    session: Session.create('compound-test', [], { id: 'compound-test', version: SESSION_FORMAT_VERSION, createdAt: 1, isSeeded: false, agentPreset: 'fixture', cwd: '/fixture' }),
+  }
+  agent.ctx = createScope(ctx, agent).ctx
+  bindScopeParent(agent, leanKey)
+  let seq = 0
+  const runBash = async (command) => (await ctx.tools.execute({
+    agent, signal: new AbortController().signal, toolStep: ToolStep.capture(ctx.tools, agent),
+    calls: [{ id: `c-${++seq}`, name: 'bash', arguments: JSON.stringify({ command }) }],
+  })).results[0].result
+
+  const deniedCompound = await runBash("cd ~/.dsh/.agent-presets/lean && nl -ba a.mjs | sed -n '1,50p'; echo '==='; nl -ba b.mjs | sed -n '20,60p'")
+  assert.equal(deniedCompound.error?.info?.code, 'LEAN_NATIVE_INSPECTION')
+  assert.match(deniedCompound.error.message, /ONE parallel batch/)
+
+  const pipeCmd = 'cd /fixture && grep -n item src/notes.md | head -20'
+  const hints = []
+  for (let i = 1; i <= 7; i += 1) {
+    const r = await runBash(pipeCmd)
+    hints.push(r.content.length > 1)
+  }
+  assert.deepEqual(hints, [true, false, false, false, false, false, true], 'soft hint must fire on 1st call and re-arm on 7th')
 })

@@ -193,14 +193,24 @@ export function applyAtomicEdits(source, edits, maxFileBytes = MAX_FILE_BYTES) {
     const bulk = replaceAll && edits.length === 1
     const matches = []
     let count = 0
-    let from = 0
-    while (from <= source.length) {
-      const idx = source.indexOf(oldStr, from)
-      if (idx < 0) break
-      count++
-      if (!bulk) matches.push(idx)
-      from = idx + oldStr.length
-      if (!replaceAll && count > 1) break
+    if (!replaceAll) {
+      const first = source.indexOf(oldStr)
+      if (first >= 0) {
+        count = 1
+        matches.push(first)
+        // 重叠出现（如 "aaa" 中的 "aa"）同样算多处匹配，不能只改第一处。
+        const second = source.indexOf(oldStr, first + 1)
+        if (second >= 0) { count = 2; matches.push(second) }
+      }
+    } else {
+      let from = 0
+      while (from <= source.length) {
+        const idx = source.indexOf(oldStr, from)
+        if (idx < 0) break
+        count++
+        if (!bulk) matches.push(idx)
+        from = idx + oldStr.length
+      }
     }
 
     if (count === 0) {
